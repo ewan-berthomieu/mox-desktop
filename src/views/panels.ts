@@ -335,8 +335,6 @@ export function renderBrowserPanel(s: PanelsState): string {
 }
 
 export function renderInspector(s: PanelsState): string {
-  const snap = s.snapshot;
-  const unread = s.notifications.filter((n) => n.status === "unread").slice(0, 3);
   const projectCard = s.activeProject
     ? `<div class="insp-card">
         <div class="insp-title">
@@ -353,7 +351,7 @@ export function renderInspector(s: PanelsState): string {
           s.activeProjectFiles.length > 0
             ? `<div class="proj-files-list">
                 ${s.activeProjectFiles
-                  .slice(0, 22)
+                  .slice(0, 30)
                   .map(
                     (f) => `<div class="proj-file-row">
                       <span class="proj-file-ico">${f.isDir ? "▸" : "·"}</span>
@@ -368,113 +366,28 @@ export function renderInspector(s: PanelsState): string {
       </div>`
     : "";
 
-  return `
-    ${projectCard}
-    <div class="insp-card">
-      <div class="insp-title">
-        <span>Télémétrie Mac</span>
-        <span class="tag ${snap?.splashHealthy ? "ok" : "warn"}">${snap?.splashUnloaded ? "Déchargé" : snap?.splashHealthy ? "Splash OK" : "Arrêté"}</span>
-      </div>
-      <div class="metric-grid">
-        <div class="metric">
-          <div class="metric-label">CPU</div>
-          <div class="metric-val">${snap ? `${Math.round(snap.cpuPercent)}%` : "—"}</div>
-          <div class="metric-sub">${escapeHtml(snap?.thermalLabel || "—")}</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label">GPU</div>
-          <div class="metric-val">${snap ? `${Math.round(snap.gpuPercent)}%` : "—"}</div>
-          <div class="metric-sub">${snap ? `${snap.gpuMemGB.toFixed(1)} Go · cap ${snap.gpuShare}%` : "—"}</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label">RAM</div>
-          <div class="metric-val">${snap ? `${snap.ramUsedGB.toFixed(1)}` : "—"}</div>
-          <div class="metric-sub">${snap ? `/ ${snap.ramTotalGB.toFixed(0)} Go` : "—"}</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label">Decode</div>
-          <div class="metric-val">${snap?.decodeTokS ? `${Math.round(snap.decodeTokS)}` : snap?.decodeAvgTokS ? `${Math.round(snap.decodeAvgTokS)}` : "—"}</div>
-          <div class="metric-sub">${snap ? `tok/s · ${snap.powerWatts.toFixed(0)}W` : "—"}</div>
-        </div>
-      </div>
-      ${
-        snap
-          ? `<div style="display:flex;flex-direction:column;gap:4px;">
-              <div class="row between" style="font-size:11px;color:var(--text-muted)">
-                <span>Plafond GPU</span>
-                <span style="font-family:var(--mono)">${snap.gpuShare}%</span>
-              </div>
-              <input type="range" id="gpu-slider" min="25" max="100" step="5" value="${snap.gpuShare}" />
-            </div>`
-          : ""
-      }
-      <div class="row wrap">
-        <button class="btn sm" id="insp-splash-unload">${snap?.splashUnloaded ? "Charger LLM" : "Décharger LLM"}</button>
-        <button class="btn sm" id="insp-splash-restart">Redémarrer Splash</button>
-        <button class="btn sm" id="insp-gw-restart">Redémarrer GW</button>
-      </div>
-    </div>
+  const artifactsCard =
+    s.artifacts.length > 0
+      ? `<div class="insp-card">
+          <div class="insp-title">
+            <span>Fichiers générés</span>
+            <span class="badge subtle">${s.artifacts.length}</span>
+          </div>
+          ${s.artifacts
+            .slice(0, 10)
+            .map(
+              (a) => `<div class="row between" style="font-size:11.5px">
+                <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</span>
+                <button class="btn sm" data-dl-artifact="${escapeHtml(a.name)}" title="${formatBytes(a.sizeBytes)}">↓</button>
+              </div>`
+            )
+            .join("")}
+        </div>`
+      : "";
 
-    <div class="insp-card">
-      <div class="insp-title">
-        <span>Compagnon iPhone</span>
-        <span class="tag ${snap && snap.companionClientsCount > 0 ? "ok" : ""}">${snap && snap.companionClientsCount > 0 ? "Connecté" : "En attente"}</span>
-      </div>
-      <div style="font-size:11.5px;color:var(--text-muted)">
-        Serveur local intégré (:8742 · LAN / VPN / Bonjour).
-      </div>
-      <button class="btn sm primary" id="insp-pair-qr">Appairer iPhone (QR)</button>
-    </div>
+  if (!projectCard && !artifactsCard) {
+    return `<div style="font-size:12px;color:var(--text-dim);padding:12px 6px;line-height:1.45">Sélectionne un Workspace pour explorer ses fichiers.</div>`;
+  }
 
-    <div class="insp-card">
-      <div class="insp-title">
-        <span>Modèle actif</span>
-        <span class="tag">${escapeHtml(snap?.maxContextLabel || "1M")}</span>
-      </div>
-      <div style="font-family:var(--mono);font-size:11.5px;color:var(--text);word-break:break-word;">
-        ${escapeHtml(snap?.activeModel || "muse-glimmer-1.5-30b-abliterated-int4")}
-      </div>
-      <div style="font-size:11px;color:var(--text-muted)">
-        ${snap ? `Batterie ${snap.batteryPercent}% ${snap.bypassActive ? "· Bypass secteur" : snap.onAC ? "· Secteur" : "· Batterie"}` : "—"}
-      </div>
-    </div>
-
-    <div class="insp-card">
-      <div class="insp-title">
-        <span>Alertes récentes</span>
-        <span class="badge subtle">${s.notifications.filter((n) => n.status === "unread").length}</span>
-      </div>
-      ${
-        unread.length === 0
-          ? `<div style="font-size:12px;color:var(--text-dim)">Tout est lu.</div>`
-          : unread
-              .map(
-                (n) => `<button class="nav-item" style="padding:6px;background:var(--bg);border:1px solid var(--border);" data-insp-notif="${n.id}">
-                  <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text)">${escapeHtml(n.title)}</span>
-                </button>`
-              )
-              .join("")
-      }
-    </div>
-
-    <div class="insp-card">
-      <div class="insp-title">
-        <span>Fichiers récents</span>
-        <span class="badge subtle">${s.artifacts.length}</span>
-      </div>
-      ${
-        s.artifacts.length === 0
-          ? `<div style="font-size:12px;color:var(--text-dim)">Aucun artifact.</div>`
-          : s.artifacts
-              .slice(0, 6)
-              .map(
-                (a) => `<div class="row between" style="font-size:11.5px">
-                  <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</span>
-                  <button class="btn sm" data-dl-artifact="${escapeHtml(a.name)}" title="${formatBytes(a.sizeBytes)}">↓</button>
-                </div>`
-              )
-              .join("")
-      }
-    </div>
-  `;
+  return `${projectCard}${artifactsCard}`;
 }

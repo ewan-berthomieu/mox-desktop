@@ -350,25 +350,42 @@ export function onRunEvent(
   return listen<{ run_id: string; event: RunEventPayload }>("mox://run-event", (e) => cb(e.payload));
 }
 
-export async function listSessions(profile = "default", limit = 50): Promise<SessionDTO[]> {
-  const obj = await apiRequest<any>("GET", `/api/hermes${profilePrefix(profile)}/api/sessions?limit=${limit}`);
-  const rows: any[] = obj?.sessions ?? obj?.data ?? [];
-  return rows
-    .filter((r) => r?.id || r?.session_id)
-    .map((r) => {
-      const id = String(r.id ?? r.session_id);
-      const rawTitle = String(r.title ?? "").trim();
-      return {
-        id,
-        title: rawTitle || `Session ${id.slice(0, 8)}`,
-        source: String(r.source ?? "api_server"),
-        profile,
-        model: String(r.model ?? ""),
-        updatedAt: String(r.last_active ?? r.updated_at ?? ""),
-        messageCount: Number(r.message_count ?? r.turn_count ?? 0),
-        pinned: Boolean(r.pinned),
-      };
+export async function listSessions(profile = "default", limit = 60): Promise<SessionDTO[]> {
+  const prefix = profilePrefix(profile);
+  const [apiRes, localRes] = await Promise.all([
+    apiRequest<any>("GET", `/api/hermes${prefix}/api/sessions?source=api_server&limit=${limit}`).catch(() => null),
+    apiRequest<any>("GET", `/api/hermes${prefix}/api/sessions?source=local&limit=${limit}`).catch(() => null),
+  ]);
+
+  const rawRows: any[] = [
+    ...(apiRes?.sessions ?? apiRes?.data ?? []),
+    ...(localRes?.sessions ?? localRes?.data ?? []),
+  ];
+
+  const byId = new Map<string, SessionDTO>();
+  for (const r of rawRows) {
+    const id = String(r?.id ?? r?.session_id ?? "").trim();
+    if (!id || byId.has(id)) continue;
+    const src = String(r?.source ?? "api_server").toLowerCase();
+    if (src === "cron" || src === "heartbeat" || src === "subagent") continue;
+    const rawTitle = String(r?.title ?? "").trim();
+    byId.set(id, {
+      id,
+      title: rawTitle || `Session ${id.slice(0, 8)}`,
+      source: src,
+      profile,
+      model: String(r?.model ?? ""),
+      updatedAt: String(r?.last_active ?? r?.updated_at ?? ""),
+      messageCount: Number(r?.message_count ?? r?.turn_count ?? 0),
+      pinned: Boolean(r?.pinned),
     });
+  }
+
+  return Array.from(byId.values()).sort((a, b) => {
+    const ta = Date.parse(a.updatedAt) || 0;
+    const tb = Date.parse(b.updatedAt) || 0;
+    return tb - ta;
+  });
 }
 
 export async function createSession(

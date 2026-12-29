@@ -95,7 +95,8 @@ function startMainApp() {
   const state = {
     view: "chat" as ViewName,
     showLeft: true,
-    showRight: true,
+    showRight: false,
+    userClosedRight: false,
     theme: (localStorage.getItem("mox_theme") || "dark") as "dark" | "light",
     accent: localStorage.getItem("mox_accent") || "cobalt",
     paletteOpen: false,
@@ -711,7 +712,10 @@ function startMainApp() {
   async function startNewConversationDraft(workspaceId: string | null) {
     state.activeSession = null;
     state.draftWorkspaceId = workspaceId;
-    if (workspaceId) state.expandedProjects.add(workspaceId);
+    if (workspaceId) {
+      state.expandedProjects.add(workspaceId);
+      if (!state.userClosedRight) state.showRight = true;
+    }
     state.chat.messages = [];
     state.chat.pendingApproval = null;
     state.chat.commentary = "";
@@ -732,6 +736,7 @@ function startMainApp() {
     state.chat.pendingApproval = null;
     state.chat.commentary = "";
     syncWorkspaceContext();
+    if (getActiveWorkspace() && !state.userClosedRight) state.showRight = true;
     await refreshActiveProjectFiles();
     render();
     try {
@@ -1140,6 +1145,7 @@ function startMainApp() {
     });
     document.getElementById("toggle-right-btn")?.addEventListener("click", () => {
       state.showRight = !state.showRight;
+      state.userClosedRight = !state.showRight;
       render();
     });
     document.getElementById("theme-toggle-btn")?.addEventListener("click", toggleTheme);
@@ -1845,30 +1851,6 @@ function startMainApp() {
       await refreshActiveProjectFiles();
       updateInspectorOnly();
     });
-    document.getElementById("gpu-slider")?.addEventListener("change", async (e) => {
-      const res = await apiRequest<{ message: string }>("POST", "/api/deck/gpu-share", { percent: Number((e.target as HTMLInputElement).value) });
-      showToast(res.message);
-      await refreshDeckFull();
-      updateInspectorOnly();
-    });
-    document.getElementById("insp-splash-unload")?.addEventListener("click", async () => {
-      const res = await apiRequest<{ message: string }>("POST", "/api/deck/splash/unload", {});
-      showToast(res.message);
-      await refreshDeckFull();
-      updateInspectorOnly();
-    });
-    document.getElementById("insp-splash-restart")?.addEventListener("click", async () => {
-      const res = await apiRequest<{ message: string }>("POST", "/api/deck/splash/restart", {});
-      showToast(res.message);
-    });
-    document.getElementById("insp-gw-restart")?.addEventListener("click", async () => {
-      const res = await apiRequest<{ message: string }>("POST", "/api/deck/gateway/restart", {});
-      showToast(res.message);
-    });
-    document.getElementById("insp-pair-qr")?.addEventListener("click", () => void openQRModal());
-    document.querySelectorAll<HTMLElement>("[data-insp-notif]").forEach((el) => {
-      el.addEventListener("click", () => switchView("inbox"));
-    });
     document.querySelectorAll<HTMLElement>("[data-dl-artifact]").forEach((el) => {
       el.addEventListener("click", async () => {
         const name = el.dataset.dlArtifact!;
@@ -1901,6 +1883,7 @@ function startMainApp() {
     } else if (mod && e.key.toLowerCase() === "j") {
       e.preventDefault();
       state.showRight = !state.showRight;
+      state.userClosedRight = !state.showRight;
       render();
     } else if (e.key === "Escape") {
       if (state.wsMenuOpenId) {
