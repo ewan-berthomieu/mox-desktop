@@ -1,11 +1,12 @@
 use crate::auth::{detect_all_reachable_hosts, host_display_name, CompanionAuth};
 use crate::brain::{BrainDatabase, UpsertOutcome};
 use crate::phone_hub::PhoneNodeHub;
+use crate::projects::ProjectsManager;
 use crate::services::{
     list_artifacts, read_artifact, save_artifact, synthesize_speech_local, LiveBrowserController,
     MediaGenerateRequest, UltraMediaCoordinator,
 };
-use crate::telemetry::DeckController;
+use crate::telemetry::{AppConfigDTO, DeckController, PowerPolicyDTO};
 use axum::{
     body::Body,
     extract::{Path, Query, Request, State, WebSocketUpgrade},
@@ -32,6 +33,7 @@ pub struct CompanionState {
     pub auth: Arc<CompanionAuth>,
     pub brain: Arc<BrainDatabase>,
     pub deck: Arc<DeckController>,
+    pub projects: Arc<ProjectsManager>,
     pub phone_hub: Arc<PhoneNodeHub>,
     pub browser: Arc<LiveBrowserController>,
     pub ultra_media: Arc<UltraMediaCoordinator>,
@@ -70,11 +72,24 @@ fn build_router(state: CompanionState) -> Router {
         .route("/ws/phone-node", get(handle_ws_phone_node))
         // Deck Telemetry & Controls
         .route("/api/deck/snapshot", get(handle_deck_snapshot))
+        .route("/api/deck/full", get(handle_deck_full))
+        .route("/api/deck/config", post(handle_deck_config))
+        .route("/api/deck/power-policy", post(handle_deck_power_policy))
+        .route("/api/deck/power-policy/reset", post(handle_deck_power_policy_reset))
+        .route("/api/deck/power-mode", post(handle_deck_power_mode))
+        .route("/api/deck/eco-mode", post(handle_deck_eco_mode))
+        .route("/api/deck/discord-battery", post(handle_deck_discord_battery))
+        .route("/api/deck/launch-at-login", post(handle_deck_launch_at_login))
         .route("/api/deck/gpu-share", post(handle_gpu_share))
         .route("/api/deck/splash/unload", post(handle_splash_unload))
         .route("/api/deck/splash/restart", post(handle_splash_restart))
         .route("/api/deck/gateway/toggle", post(handle_gateway_toggle))
         .route("/api/deck/gateway/restart", post(handle_gateway_restart))
+        // Projets IA (~/Documents/Projets-IA)
+        .route("/api/projects", get(handle_projects_list).post(handle_projects_create))
+        .route("/api/projects/root", post(handle_projects_set_root))
+        .route("/api/projects/bind", post(handle_projects_bind))
+        .route("/api/projects/{id}/files", get(handle_projects_files))
         // Brain
         .route("/api/brain/stats", get(handle_brain_stats))
         .route("/api/brain/memories", get(handle_brain_list).post(handle_brain_create))
@@ -188,7 +203,7 @@ async fn handle_ping(State(state): State<CompanionState>) -> impl IntoResponse {
     .is_ok();
     Json(json!({
         "ok": true,
-        "version": "4.0.0",
+        "version": "4.1.0",
         "hostName": host_display_name(),
         "gatewayRunning": gw,
     }))
@@ -236,6 +251,164 @@ async fn handle_deck_snapshot(State(state): State<CompanionState>) -> impl IntoR
     let clients = if state.phone_hub.current_status().connected { 1 } else { 0 };
     let snap = state.deck.build_snapshot(&state.brain, clients).await;
     Json(snap)
+}
+
+async fn handle_deck_full(State(state): State<CompanionState>) -> impl IntoResponse {
+    let ps = state.phone_hub.current_status();
+    let full = state
+        .deck
+        .build_full_state(&state.brain, ps.connected, ps.device_name)
+        .await;
+    Json(full)
+}
+
+async fn handle_deck_config(
+    State(state): State<CompanionState>,
+    Json(cfg): Json<AppConfigDTO>,
+) -> impl IntoResponse {
+    match state.deck.save_config(&cfg) {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "config": saved, "message": "Configuration enregistrée" }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+async fn handle_deck_power_policy(
+    State(state): State<CompanionState>,
+    Json(pol): Json<PowerPolicyDTO>,
+) -> impl IntoResponse {
+    match state.deck.save_power_policy(&pol) {
+        Ok(saved) => {
+            let d = Arc::clone(&state.deck);
+            std::thread::spawn(move || d.apply_power_policy_now());
+            (StatusCode::OK, Json(json!({ "ok": true, "powerPolicy": saved, "message": "Politique énergie enregistrée" }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+async fn handle_deck_power_policy_reset(State(state): State<CompanionState>) -> impl IntoResponse {
+    match state.deck.reset_power_policy() {
+        Ok(saved) => {
+            let d = Arc::clone(&state.deck);
+            std::thread::spawn(move || d.apply_power_policy_now());
+            (StatusCode::OK, Json(json!({ "ok": true, "powerPolicy": saved, "message": "Politique énergie réinitialisée" }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PowerModeReq {
+    mode: String,
+}
+
+async fn handle_deck_power_mode(
+    State(state): State<CompanionState>,
+    Json(body): Json<PowerModeReq>,
+) -> impl IntoResponse {
+    match state.deck.set_power_mode(&body.mode) {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "powerPolicy": saved, "message": format!("Mode énergie : {}", saved.mode) }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnabledReq {
+    enabled: bool,
+}
+
+async fn handle_deck_eco_mode(
+    State(state): State<CompanionState>,
+    Json(body): Json<EnabledReq>,
+) -> impl IntoResponse {
+    let val = state.deck.set_eco_forced(body.enabled);
+    Json(json!({ "ok": true, "ecoForced": val, "message": if val { "Mode Cinéma / Éco activé" } else { "Mode Cinéma / Éco désactivé" } }))
+}
+
+#[derive(Deserialize)]
+struct AllowedReq {
+    allowed: bool,
+}
+
+async fn handle_deck_discord_battery(
+    State(state): State<CompanionState>,
+    Json(body): Json<AllowedReq>,
+) -> impl IntoResponse {
+    let val = state.deck.set_discord_allowed_on_battery(body.allowed);
+    Json(json!({ "ok": true, "discordAllowedOnBattery": val, "message": if val { "Discord autorisé sur batterie" } else { "Discord bloqué sur batterie" } }))
+}
+
+async fn handle_deck_launch_at_login(
+    State(state): State<CompanionState>,
+    Json(body): Json<EnabledReq>,
+) -> impl IntoResponse {
+    match state.deck.set_launch_at_login(body.enabled) {
+        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "launchAtLogin": val, "message": if val { "Lancement à la session activé" } else { "Lancement à la session désactivé" } }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+async fn handle_projects_list(State(state): State<CompanionState>) -> impl IntoResponse {
+    Json(state.projects.list_projects())
+}
+
+#[derive(Deserialize)]
+struct CreateProjectReq {
+    name: String,
+    description: Option<String>,
+}
+
+async fn handle_projects_create(
+    State(state): State<CompanionState>,
+    Json(body): Json<CreateProjectReq>,
+) -> impl IntoResponse {
+    match state.projects.create_project(&body.name, body.description.as_deref()) {
+        Ok(proj) => (StatusCode::CREATED, Json(json!({ "ok": true, "project": proj }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetRootReq {
+    path: String,
+}
+
+async fn handle_projects_set_root(
+    State(state): State<CompanionState>,
+    Json(body): Json<SetRootReq>,
+) -> impl IntoResponse {
+    match state.projects.set_root(&body.path) {
+        Ok(p) => (StatusCode::OK, Json(json!({ "ok": true, "projectsRoot": p }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BindProjectReq {
+    session_id: String,
+    project_id: Option<String>,
+}
+
+async fn handle_projects_bind(
+    State(state): State<CompanionState>,
+    Json(body): Json<BindProjectReq>,
+) -> impl IntoResponse {
+    match state.projects.bind_session(&body.session_id, body.project_id.as_deref()) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+async fn handle_projects_files(
+    State(state): State<CompanionState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let decoded = urlencoding::decode(&id).map(|s| s.into_owned()).unwrap_or(id);
+    match state.projects.list_project_files(&decoded) {
+        Ok(files) => (StatusCode::OK, Json(json!({ "ok": true, "files": files }))).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
 }
 
 #[derive(Deserialize)]

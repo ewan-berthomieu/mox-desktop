@@ -3,6 +3,7 @@ pub mod brain;
 pub mod client;
 pub mod mcp_bridge;
 pub mod phone_hub;
+pub mod projects;
 pub mod server;
 pub mod services;
 pub mod sse;
@@ -13,6 +14,7 @@ use base64::Engine;
 use brain::BrainDatabase;
 use client::{profile_prefix, MoxClient};
 use phone_hub::PhoneNodeHub;
+use projects::ProjectsManager;
 use serde_json::{json, Value};
 use server::{start_companion_server, CompanionState, COMPANION_PORT};
 use services::{LiveBrowserController, UltraMediaCoordinator};
@@ -21,13 +23,18 @@ use std::sync::Arc;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, Manager, Position, Size, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
 use telemetry::DeckController;
+
+const DECK_WIDTH: f64 = 416.0;
+const DECK_HEIGHT: f64 = 610.0;
 
 struct AppState {
     client: Arc<MoxClient>,
     auth: Arc<CompanionAuth>,
+    projects: Arc<ProjectsManager>,
 }
 
 #[tauri::command]
@@ -58,6 +65,84 @@ async fn revoke_companion_token(state: State<'_, AppState>) -> Result<String, St
 }
 
 #[tauri::command]
+async fn open_main_window(app: AppHandle, view: Option<String>) -> Result<(), String> {
+    if let Some(deck) = app.get_webview_window("deck") {
+        let _ = deck.hide();
+    }
+    show_main_window(&app);
+    if let Some(v) = view.filter(|s| !s.trim().is_empty()) {
+        let _ = app.emit("mox://navigate", v);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn hide_deck_window(app: AppHandle) -> Result<(), String> {
+    if let Some(deck) = app.get_webview_window("deck") {
+        let _ = deck.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn notify_theme_changed(app: AppHandle, theme: String) -> Result<(), String> {
+    let _ = app.emit("mox://theme-changed", theme);
+    Ok(())
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+async fn open_in_finder(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Chemin invalide.".into());
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_default();
+        format!("{home}/{rest}")
+    } else {
+        trimmed.to_string()
+    };
+    let p = PathBuf::from(&expanded);
+    if !p.exists() {
+        return Err("Dossier ou fichier introuvable.".into());
+    }
+    std::process::Command::new("/usr/bin/open")
+        .arg(&p)
+        .spawn()
+        .map_err(|e| format!("Ouverture Finder impossible : {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_logs_dir() -> Result<(), String> {
+    let logs = CompanionAuth::default_home().join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    std::process::Command::new("/usr/bin/open")
+        .arg(&logs)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn run_hermes_doctor() -> Result<(), String> {
+    let script = r#"tell application "Terminal"
+activate
+do script "hermes doctor"
+end tell"#;
+    std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
 async fn start_chat_run(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -66,12 +151,24 @@ async fn start_chat_run(
     image_data_url: Option<String>,
     reasoning_effort: String,
     profile: String,
+    project_id: Option<String>,
 ) -> Result<String, String> {
     let prefix = profile_prefix(&profile);
     let mut payload = json!({
         "session_id": session_id,
         "reasoning_effort": if reasoning_effort.is_empty() { "low" } else { reasoning_effort.as_str() },
     });
+
+    // Inject project workspace instructions if session or explicit projectId belongs to a project
+    let resolved_project = project_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|pid| state.projects.get_project(pid))
+        .or_else(|| state.projects.get_project_for_session(&session_id));
+
+    if let Some(proj) = resolved_project {
+        payload["instructions"] = json!(ProjectsManager::workspace_instructions(&proj));
+    }
 
     if let Some(img) = image_data_url.filter(|s| !s.is_empty()) {
         let text = if input.trim().is_empty() {
@@ -195,6 +292,49 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn position_and_show_deck(app: &AppHandle, rect: &tauri::Rect) {
+    let Some(deck) = app.get_webview_window("deck") else {
+        show_main_window(app);
+        return;
+    };
+
+    let mon = app.primary_monitor().ok().flatten();
+    let scale = mon.as_ref().map(|m| m.scale_factor()).unwrap_or(2.0);
+
+    let (rx, ry) = match rect.position {
+        Position::Physical(p) => (p.x as f64 / scale, p.y as f64 / scale),
+        Position::Logical(l) => (l.x, l.y),
+    };
+    let (rw, rh) = match rect.size {
+        Size::Physical(s) => (s.width as f64 / scale, s.height as f64 / scale),
+        Size::Logical(l) => (l.width, l.height),
+    };
+
+    let (mon_x, mon_y, mon_w, mon_h) = if let Some(m) = mon {
+        let p = m.position();
+        let s = m.size();
+        (
+            p.x as f64 / scale,
+            p.y as f64 / scale,
+            s.width as f64 / scale,
+            s.height as f64 / scale,
+        )
+    } else {
+        (0.0, 0.0, 1512.0, 982.0)
+    };
+
+    let center_x = rx + rw / 2.0;
+    let max_x = (mon_x + mon_w - DECK_WIDTH - 8.0).max(mon_x + 8.0);
+    let x = (center_x - DECK_WIDTH / 2.0).clamp(mon_x + 8.0, max_x);
+    let max_y = (mon_y + mon_h - DECK_HEIGHT - 8.0).max(mon_y + 28.0);
+    let y = (ry + rh + 4.0).clamp(mon_y + 24.0, max_y);
+
+    let _ = deck.set_position(LogicalPosition::new(x, y));
+    let _ = deck.show();
+    let _ = deck.set_focus();
+    let _ = app.emit("mox://deck-opened", ());
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let hermes_home = CompanionAuth::default_home();
@@ -202,6 +342,7 @@ pub fn run() {
     let _ = auth.load_or_create_token();
     let brain = Arc::new(BrainDatabase::new(BrainDatabase::default_path()));
     let deck = Arc::new(DeckController::new(hermes_home.clone()));
+    let projects = Arc::new(ProjectsManager::new(hermes_home.clone()));
     let phone_hub = Arc::new(PhoneNodeHub::new());
     let browser = Arc::new(LiveBrowserController::new(hermes_home));
     let ultra_media = Arc::new(UltraMediaCoordinator::new());
@@ -215,6 +356,7 @@ pub fn run() {
         auth: Arc::clone(&auth),
         brain,
         deck: Arc::clone(&deck),
+        projects: Arc::clone(&projects),
         phone_hub,
         browser,
         ultra_media,
@@ -224,7 +366,10 @@ pub fn run() {
     let app_state = AppState {
         client: Arc::new(MoxClient::new()),
         auth: Arc::clone(&auth),
+        projects: Arc::clone(&projects),
     };
+
+    let deck_for_bg = Arc::clone(&deck);
 
     tauri::Builder::default()
         .manage(app_state)
@@ -235,8 +380,37 @@ pub fn run() {
                 start_companion_server(cs).await;
             });
 
-            // Build native macOS Menu Bar Tray
-            let open_i = MenuItem::with_id(app, "open", "Ouvrir MOX", true, None::<&str>)?;
+            // Background PowerPolicy tick every 15s
+            let pol_deck = Arc::clone(&deck_for_bg);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    let d = Arc::clone(&pol_deck);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        d.apply_power_policy_now();
+                    })
+                    .await;
+                }
+            });
+
+            // Create hidden Menu Bar Deck Popover window ("deck")
+            let _deck_win = WebviewWindowBuilder::new(
+                app,
+                "deck",
+                WebviewUrl::App("index.html?view=deck".into()),
+            )
+            .title("MOX Deck")
+            .inner_size(DECK_WIDTH, DECK_HEIGHT)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(false)
+            .build()?;
+
+            // Build native macOS Menu Bar Tray (left click = Deck popover, right click = context menu)
+            let open_deck_i = MenuItem::with_id(app, "open_deck", "Ouvrir le Deck", true, None::<&str>)?;
+            let open_i = MenuItem::with_id(app, "open", "Ouvrir MOX en grand", true, None::<&str>)?;
             let qr_i = MenuItem::with_id(app, "qr", "Appairer iPhone (QR)…", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let unload_i = MenuItem::with_id(app, "unload", "Décharger / Charger LLM", true, None::<&str>)?;
@@ -244,7 +418,19 @@ pub fn run() {
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quitter MOX", true, None::<&str>)?;
 
-            let menu = Menu::with_items(app, &[&open_i, &qr_i, &sep1, &unload_i, &restart_splash_i, &sep2, &quit_i])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open_deck_i,
+                    &open_i,
+                    &qr_i,
+                    &sep1,
+                    &unload_i,
+                    &restart_splash_i,
+                    &sep2,
+                    &quit_i,
+                ],
+            )?;
             let deck_for_menu = Arc::clone(&deck);
 
             let mut tray_builder = TrayIconBuilder::new()
@@ -252,8 +438,23 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .tooltip("MOX — Local AI Deck")
                 .on_menu_event(move |app, event| match event.id().as_ref() {
-                    "open" => show_main_window(app),
+                    "open_deck" => {
+                        if let Some(d) = app.get_webview_window("deck") {
+                            let _ = d.show();
+                            let _ = d.set_focus();
+                            let _ = app.emit("mox://deck-opened", ());
+                        }
+                    }
+                    "open" => {
+                        if let Some(d) = app.get_webview_window("deck") {
+                            let _ = d.hide();
+                        }
+                        show_main_window(app);
+                    }
                     "qr" => {
+                        if let Some(d) = app.get_webview_window("deck") {
+                            let _ = d.hide();
+                        }
                         show_main_window(app);
                         let _ = app.emit("mox://open-qr", ());
                     }
@@ -278,39 +479,62 @@ pub fn run() {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
+                        rect,
                         ..
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
-                                let _ = win.hide();
+                        if let Some(deck_win) = app.get_webview_window("deck") {
+                            if deck_win.is_visible().unwrap_or(false) {
+                                let _ = deck_win.hide();
                             } else {
-                                show_main_window(app);
+                                position_and_show_deck(app, &rect);
                             }
+                        } else {
+                            show_main_window(app);
                         }
                     }
                 });
 
             if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon).icon_as_template(false);
+                tray_builder = tray_builder.icon(icon);
             }
             let _ = tray_builder.build(app)?;
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            // Keep companion server & menu bar alive when closing window (Quit via Tray!)
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+        .on_window_event(|window, event| match window.label() {
+            "deck" => match event {
+                WindowEvent::Focused(false) => {
+                    let _ = window.hide();
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                _ => {}
+            },
+            "main" => {
+                // Keep companion server & menu bar alive when closing window (Quit via Tray!)
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             api_request,
             api_get_binary_base64,
             get_pairing_qr,
             revoke_companion_token,
+            open_main_window,
+            hide_deck_window,
+            notify_theme_changed,
+            quit_app,
+            open_in_finder,
+            open_logs_dir,
+            run_hermes_doctor,
             start_chat_run,
             reconnect_chat_run,
             stop_chat_run,

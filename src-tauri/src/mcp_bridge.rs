@@ -51,7 +51,7 @@ pub fn handle_request_line(line: &str) -> Option<String> {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "mox-iphone-bridge", "version": "4.0.0" }
+                    "serverInfo": { "name": "mox-iphone-bridge", "version": "4.1.0" }
                 }
             })
             .to_string(),

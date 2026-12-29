@@ -31,6 +31,101 @@ export interface DeckSnapshot {
   brainArchived: number;
   cronCount: number;
   companionClientsCount: number;
+  itlMs?: number | null;
+}
+
+export interface PowerDetailsDTO {
+  valid: boolean;
+  onAC: boolean;
+  percent: number;
+  isCharging: boolean;
+  bypassActive: boolean;
+  cycleCount: number;
+  adapterWatts: number;
+  systemLoadWatts: number;
+  systemPowerInWatts: number;
+  batteryPowerWatts: number;
+  voltageInV: number;
+  currentInA: number;
+  maxCapacityMah: number;
+  designCapacityMah: number;
+  healthPercent: number;
+}
+
+export interface PowerPolicyDTO {
+  mode: "auto" | "eco" | "perf" | string;
+  acGpuShare: number;
+  highBattThreshold: number;
+  highBattGpuShare: number;
+  midBattThreshold: number;
+  midBattGpuShare: number;
+  lowBattGpuShare: number;
+  hysteresis: number;
+  interactiveBoostEnabled: boolean;
+  autoUnloadEnabled: boolean;
+  autoUnloadThreshold: number;
+}
+
+export interface AppConfigDTO {
+  inferenceEngine: string;
+  splashUrl: string;
+  splashLaunchAgent: string;
+  hermesAppPath: string;
+  webAppUrl: string;
+  appearanceMode: string;
+  glassStyle: string;
+  accentStyle: string;
+  ambientBackdrop: boolean;
+  companionEnabled: boolean;
+  companionPort: number;
+}
+
+export interface ChannelsStatusDTO {
+  imessageOk: boolean;
+  whatsappOk: boolean;
+  discordOk: boolean;
+}
+
+export interface DeckFullStateDTO {
+  snapshot: DeckSnapshot;
+  power: PowerDetailsDTO;
+  channels: ChannelsStatusDTO;
+  ecoForced: boolean;
+  discordAllowedOnBattery: boolean;
+  launchAtLogin: boolean;
+  config: AppConfigDTO;
+  powerPolicy: PowerPolicyDTO;
+  companionUrls: string[];
+  companionBoundHosts: string[];
+  phoneConnected: boolean;
+  phoneDeviceName: string;
+  inferenceActive: boolean;
+}
+
+export interface ProjectDTO {
+  id: string;
+  name: string;
+  folderName: string;
+  path: string;
+  description: string;
+  createdAt: string;
+  exists: boolean;
+  fileCount: number;
+  isGitRepo: boolean;
+  managed: boolean;
+}
+
+export interface ProjectsListResponse {
+  projectsRoot: string;
+  projects: ProjectDTO[];
+  sessionProjects: Record<string, string>;
+}
+
+export interface ProjectFileEntry {
+  name: string;
+  isDir: boolean;
+  sizeBytes: number;
+  path: string;
 }
 
 export interface SessionDTO {
@@ -208,6 +303,7 @@ export async function startChatRun(params: {
   imageDataUrl?: string | null;
   reasoningEffort: string;
   profile: string;
+  projectId?: string | null;
 }): Promise<string> {
   return await invoke<string>("start_chat_run", {
     sessionId: params.sessionId,
@@ -215,6 +311,7 @@ export async function startChatRun(params: {
     imageDataUrl: params.imageDataUrl ?? null,
     reasoningEffort: params.reasoningEffort,
     profile: params.profile,
+    projectId: params.projectId ?? null,
   });
 }
 
@@ -266,11 +363,18 @@ export async function listSessions(profile = "default", limit = 50): Promise<Ses
     });
 }
 
-export async function createSession(title?: string, profile = "default"): Promise<SessionDTO> {
+export async function createSession(
+  title?: string,
+  profile = "default",
+  systemPrompt?: string
+): Promise<SessionDTO> {
+  const payload: Record<string, unknown> = {};
+  if (title) payload.title = title;
+  if (systemPrompt) payload.system_prompt = systemPrompt;
   const obj = await apiRequest<any>(
     "POST",
     `/api/hermes${profilePrefix(profile)}/api/sessions`,
-    title ? { title } : {}
+    payload
   );
   const row = obj?.session ?? obj;
   const id = String(row?.id ?? row?.session_id ?? "");
@@ -285,6 +389,65 @@ export async function createSession(title?: string, profile = "default"): Promis
     messageCount: 0,
     pinned: false,
   };
+}
+
+export async function fetchDeckFull(): Promise<DeckFullStateDTO> {
+  return await apiRequest<DeckFullStateDTO>("GET", "/api/deck/full");
+}
+
+export async function saveDeckConfig(config: AppConfigDTO): Promise<{ ok: boolean; config: AppConfigDTO; message: string }> {
+  return await apiRequest("POST", "/api/deck/config", config);
+}
+
+export async function savePowerPolicy(policy: PowerPolicyDTO): Promise<{ ok: boolean; powerPolicy: PowerPolicyDTO; message: string }> {
+  return await apiRequest("POST", "/api/deck/power-policy", policy);
+}
+
+export async function resetPowerPolicy(): Promise<{ ok: boolean; powerPolicy: PowerPolicyDTO; message: string }> {
+  return await apiRequest("POST", "/api/deck/power-policy/reset", {});
+}
+
+export async function setPowerMode(mode: "auto" | "eco" | "perf"): Promise<{ ok: boolean; powerPolicy: PowerPolicyDTO; message: string }> {
+  return await apiRequest("POST", "/api/deck/power-mode", { mode });
+}
+
+export async function setEcoMode(enabled: boolean): Promise<{ ok: boolean; ecoForced: boolean; message: string }> {
+  return await apiRequest("POST", "/api/deck/eco-mode", { enabled });
+}
+
+export async function setDiscordBattery(allowed: boolean): Promise<{ ok: boolean; discordAllowedOnBattery: boolean; message: string }> {
+  return await apiRequest("POST", "/api/deck/discord-battery", { allowed });
+}
+
+export async function setLaunchAtLogin(enabled: boolean): Promise<{ ok: boolean; launchAtLogin: boolean; message: string }> {
+  return await apiRequest("POST", "/api/deck/launch-at-login", { enabled });
+}
+
+export async function listProjects(): Promise<ProjectsListResponse> {
+  return await apiRequest<ProjectsListResponse>("GET", "/api/projects");
+}
+
+export async function createProject(
+  name: string,
+  description?: string
+): Promise<{ ok: boolean; project: ProjectDTO; message?: string }> {
+  return await apiRequest("POST", "/api/projects", { name, description: description || "" });
+}
+
+export async function setProjectsRoot(path: string): Promise<{ ok: boolean; projectsRoot: string; message?: string }> {
+  return await apiRequest("POST", "/api/projects/root", { path });
+}
+
+export async function bindSessionProject(sessionId: string, projectId: string | null): Promise<{ ok: boolean }> {
+  return await apiRequest("POST", "/api/projects/bind", { sessionId, projectId });
+}
+
+export async function listProjectFiles(projectId: string): Promise<ProjectFileEntry[]> {
+  const res = await apiRequest<{ ok: boolean; files: ProjectFileEntry[] }>(
+    "GET",
+    `/api/projects/${encodeURIComponent(projectId)}/files`
+  );
+  return res.files ?? [];
 }
 
 export async function deleteSession(sessionId: string, profile = "default"): Promise<void> {

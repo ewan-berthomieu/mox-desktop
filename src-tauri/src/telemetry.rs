@@ -1,4 +1,4 @@
-use crate::auth::host_display_name;
+use crate::auth::{detect_all_reachable_hosts, host_display_name};
 use crate::brain::BrainDatabase;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,166 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfigDTO {
+    #[serde(default = "default_inference_engine")]
+    pub inference_engine: String,
+    #[serde(default = "default_splash_url")]
+    pub splash_url: String,
+    #[serde(default)]
+    pub splash_launch_agent: String,
+    #[serde(default = "default_hermes_app_path")]
+    pub hermes_app_path: String,
+    #[serde(default)]
+    pub web_app_url: String,
+    #[serde(default = "default_appearance")]
+    pub appearance_mode: String,
+    #[serde(default = "default_glass")]
+    pub glass_style: String,
+    #[serde(default = "default_accent")]
+    pub accent_style: String,
+    #[serde(default = "default_true")]
+    pub ambient_backdrop: bool,
+    #[serde(default = "default_true")]
+    pub companion_enabled: bool,
+    #[serde(default = "default_companion_port")]
+    pub companion_port: u16,
+}
+
+fn default_inference_engine() -> String { "auto".into() }
+fn default_splash_url() -> String { "http://127.0.0.1:8000".into() }
+fn default_hermes_app_path() -> String { "/Applications/Hermes.app".into() }
+fn default_appearance() -> String { "system".into() }
+fn default_glass() -> String { "clear".into() }
+fn default_accent() -> String { "system".into() }
+fn default_true() -> bool { true }
+fn default_companion_port() -> u16 { 8742 }
+
+impl Default for AppConfigDTO {
+    fn default() -> Self {
+        Self {
+            inference_engine: default_inference_engine(),
+            splash_url: default_splash_url(),
+            splash_launch_agent: String::new(),
+            hermes_app_path: default_hermes_app_path(),
+            web_app_url: String::new(),
+            appearance_mode: default_appearance(),
+            glass_style: default_glass(),
+            accent_style: default_accent(),
+            ambient_backdrop: true,
+            companion_enabled: true,
+            companion_port: 8742,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerPolicyDTO {
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default = "default_100")]
+    pub ac_gpu_share: i64,
+    #[serde(default = "default_60")]
+    pub high_batt_threshold: i64,
+    #[serde(default = "default_85")]
+    pub high_batt_gpu_share: i64,
+    #[serde(default = "default_25")]
+    pub mid_batt_threshold: i64,
+    #[serde(default = "default_55")]
+    pub mid_batt_gpu_share: i64,
+    #[serde(default = "default_50")]
+    pub low_batt_gpu_share: i64,
+    #[serde(default = "default_5")]
+    pub hysteresis: i64,
+    #[serde(default = "default_true")]
+    pub interactive_boost_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_unload_enabled: bool,
+    #[serde(default = "default_15")]
+    pub auto_unload_threshold: i64,
+}
+
+fn default_mode() -> String { "auto".into() }
+fn default_100() -> i64 { 100 }
+fn default_85() -> i64 { 85 }
+fn default_60() -> i64 { 60 }
+fn default_55() -> i64 { 55 }
+fn default_50() -> i64 { 50 }
+fn default_25() -> i64 { 25 }
+fn default_15() -> i64 { 15 }
+fn default_5() -> i64 { 5 }
+
+impl Default for PowerPolicyDTO {
+    fn default() -> Self {
+        Self {
+            mode: default_mode(),
+            ac_gpu_share: 100,
+            high_batt_threshold: 60,
+            high_batt_gpu_share: 85,
+            mid_batt_threshold: 25,
+            mid_batt_gpu_share: 55,
+            low_batt_gpu_share: 50,
+            hysteresis: 5,
+            interactive_boost_enabled: true,
+            auto_unload_enabled: true,
+            auto_unload_threshold: 15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerDetailsDTO {
+    pub valid: bool,
+    #[serde(rename = "onAC")]
+    pub on_ac: bool,
+    pub percent: i64,
+    pub is_charging: bool,
+    pub bypass_active: bool,
+    pub cycle_count: i64,
+    pub adapter_watts: i64,
+    pub system_load_watts: f64,
+    pub system_power_in_watts: f64,
+    pub battery_power_watts: f64,
+    pub voltage_in_v: f64,
+    pub current_in_a: f64,
+    pub max_capacity_mah: i64,
+    pub design_capacity_mah: i64,
+    pub health_percent: i64,
+}
+
+impl Default for PowerDetailsDTO {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            on_ac: true,
+            percent: 100,
+            is_charging: false,
+            bypass_active: false,
+            cycle_count: 0,
+            adapter_watts: 0,
+            system_load_watts: 0.0,
+            system_power_in_watts: 0.0,
+            battery_power_watts: 0.0,
+            voltage_in_v: 0.0,
+            current_in_a: 0.0,
+            max_capacity_mah: 0,
+            design_capacity_mah: 0,
+            health_percent: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelsStatusDTO {
+    pub imessage_ok: bool,
+    pub whatsapp_ok: bool,
+    pub discord_ok: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +210,24 @@ pub struct DeckSnapshotDTO {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeckFullStateDTO {
+    pub snapshot: DeckSnapshotDTO,
+    pub power: PowerDetailsDTO,
+    pub channels: ChannelsStatusDTO,
+    pub eco_forced: bool,
+    pub discord_allowed_on_battery: bool,
+    pub launch_at_login: bool,
+    pub config: AppConfigDTO,
+    pub power_policy: PowerPolicyDTO,
+    pub companion_urls: Vec<String>,
+    pub companion_bound_hosts: Vec<String>,
+    pub phone_connected: bool,
+    pub phone_device_name: String,
+    pub inference_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CronJobDTO {
     pub id: String,
     pub name: String,
@@ -60,89 +238,395 @@ pub struct CronJobDTO {
     pub last_run: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplashRawMetrics {
+    pub decode_tokens: f64,
+    pub decode_wall_ms: f64,
+    pub prefill_tokens: f64,
+    pub prefill_wall_ms: f64,
+    pub ttft_p50_ms: f64,
+    pub itl_p50_ms: f64,
+    pub decode_avg_tok_s: f64,
+    pub prefill_avg_tok_s: f64,
+    pub gpu_share_percent: i64,
+    pub thermal_label: String,
+    pub thermal_warning: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryBand {
+    Ac,
+    High,
+    Mid,
+    Low,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerDecision {
+    pub gpu_share: i64,
+    pub band: BatteryBand,
+    pub should_unload: bool,
+    pub should_reload: bool,
+}
+
+pub fn clamp_gpu_share(percent: i64) -> i64 {
+    percent.clamp(50, 100)
+}
+
+pub fn evaluate_power_policy(
+    policy: &PowerPolicyDTO,
+    power: &PowerDetailsDTO,
+    previous_band: BatteryBand,
+    is_interactive_active: bool,
+    splash_healthy: bool,
+    splash_unloaded: bool,
+    auto_unloaded_by_policy: bool,
+) -> PowerDecision {
+    if policy.mode == "auto" && policy.auto_unload_enabled && power.valid {
+        if !power.on_ac && power.percent <= policy.auto_unload_threshold && splash_healthy && !splash_unloaded {
+            return PowerDecision {
+                gpu_share: 50,
+                band: BatteryBand::Low,
+                should_unload: true,
+                should_reload: false,
+            };
+        }
+        if power.on_ac && auto_unloaded_by_policy && splash_unloaded {
+            return PowerDecision {
+                gpu_share: clamp_gpu_share(policy.ac_gpu_share),
+                band: BatteryBand::Ac,
+                should_unload: false,
+                should_reload: true,
+            };
+        }
+    }
+
+    match policy.mode.as_str() {
+        "eco" => PowerDecision {
+            gpu_share: 50,
+            band: if power.on_ac { BatteryBand::Ac } else { BatteryBand::Low },
+            should_unload: false,
+            should_reload: false,
+        },
+        "perf" => PowerDecision {
+            gpu_share: clamp_gpu_share(policy.ac_gpu_share),
+            band: if power.on_ac { BatteryBand::Ac } else { BatteryBand::High },
+            should_unload: false,
+            should_reload: false,
+        },
+        _ => {
+            if power.on_ac {
+                return PowerDecision {
+                    gpu_share: clamp_gpu_share(policy.ac_gpu_share),
+                    band: BatteryBand::Ac,
+                    should_unload: false,
+                    should_reload: false,
+                };
+            }
+            let pct = if power.valid { power.percent } else { 100 };
+            let h = policy.hysteresis.max(0);
+            let high_th = policy.high_batt_threshold;
+            let mid_th = policy.mid_batt_threshold;
+
+            let band = if previous_band == BatteryBand::Low && pct < mid_th + h {
+                BatteryBand::Low
+            } else if previous_band == BatteryBand::Mid && pct < high_th + h && pct > mid_th {
+                BatteryBand::Mid
+            } else if pct > high_th {
+                BatteryBand::High
+            } else if pct > mid_th {
+                BatteryBand::Mid
+            } else {
+                BatteryBand::Low
+            };
+
+            let mut target = match band {
+                BatteryBand::Ac => policy.ac_gpu_share,
+                BatteryBand::High => policy.high_batt_gpu_share,
+                BatteryBand::Mid => policy.mid_batt_gpu_share,
+                BatteryBand::Low => policy.low_batt_gpu_share,
+            };
+
+            if policy.interactive_boost_enabled && band != BatteryBand::Low && is_interactive_active {
+                target = (target + 15).min(100);
+            }
+            PowerDecision {
+                gpu_share: clamp_gpu_share(target),
+                band,
+                should_unload: false,
+                should_reload: false,
+            }
+        }
+    }
+}
+
+struct PolicyRuntimeState {
+    gpu_share: i64,
+    last_band: BatteryBand,
+    auto_unloaded_by_policy: bool,
+    prev_metrics: Option<SplashRawMetrics>,
+    last_decode_live: Option<f64>,
+    last_prefill_live: Option<f64>,
+    last_inference_activity: Option<std::time::Instant>,
+}
+
 pub struct DeckController {
     hermes_home: PathBuf,
-    gpu_share: Mutex<i64>,
-    splash_label: String,
-    splash_plist: PathBuf,
+    runtime: Mutex<PolicyRuntimeState>,
+    splash_label: Mutex<String>,
 }
 
 impl DeckController {
     pub fn new(hermes_home: PathBuf) -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
-        let cfg_path = hermes_home.join("state/hermesbar_config.json");
-        let cfg_label = std::fs::read_to_string(cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.get("splashLaunchAgent").and_then(|x| x.as_str()).map(|s| s.to_string()))
-            .filter(|s| !s.is_empty());
-        let label = cfg_label
-            .or_else(|| detect_splash_launch_agent(&home))
-            .unwrap_or_default();
-        let plist = PathBuf::from(&home).join(format!("Library/LaunchAgents/{label}.plist"));
-        Self {
+        let ctrl = Self {
             hermes_home,
-            gpu_share: Mutex::new(100),
-            splash_label: label,
-            splash_plist: plist,
+            runtime: Mutex::new(PolicyRuntimeState {
+                gpu_share: 100,
+                last_band: BatteryBand::Ac,
+                auto_unloaded_by_policy: false,
+                prev_metrics: None,
+                last_decode_live: None,
+                last_prefill_live: None,
+                last_inference_activity: None,
+            }),
+            splash_label: Mutex::new(String::new()),
+        };
+        let cfg = ctrl.load_config();
+        let label = if !cfg.splash_launch_agent.trim().is_empty() {
+            cfg.splash_launch_agent.trim().to_string()
+        } else {
+            detect_splash_launch_agent(&home).unwrap_or_default()
+        };
+        *ctrl.splash_label.lock().unwrap() = label;
+        if let Ok(raw) = std::fs::read_to_string(ctrl.hermes_home.join("cache/gpu_share")) {
+            if let Ok(v) = raw.trim().parse::<i64>() {
+                ctrl.runtime.lock().unwrap().gpu_share = clamp_gpu_share(v);
+            }
         }
+        ctrl
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.hermes_home.join("state/hermesbar_config.json")
+    }
+
+    fn policy_path(&self) -> PathBuf {
+        self.hermes_home.join("state/power_policy.json")
     }
 
     pub fn splash_unloaded_path(&self) -> PathBuf {
         self.hermes_home.join("cache/splash_unloaded")
     }
 
-    pub fn splash_label(&self) -> &str {
-        &self.splash_label
+    fn eco_force_path(&self) -> PathBuf {
+        self.hermes_home.join("cache/eco_mode.force")
     }
 
-    pub fn splash_plist(&self) -> &PathBuf {
-        &self.splash_plist
+    fn discord_allow_path(&self) -> PathBuf {
+        self.hermes_home.join("cache/discord_battery_allow")
     }
+
+    fn menubar_plist_path(&self) -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_default();
+        PathBuf::from(home).join("Library/LaunchAgents/ai.hermes.menubar.plist")
+    }
+
+    pub fn splash_label(&self) -> String {
+        self.splash_label.lock().unwrap().clone()
+    }
+
+    pub fn splash_plist(&self) -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let label = self.splash_label();
+        PathBuf::from(home).join(format!("Library/LaunchAgents/{label}.plist"))
+    }
+
+    // MARK: Config & Policy persistence
+
+    pub fn load_config(&self) -> AppConfigDTO {
+        std::fs::read_to_string(self.config_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<AppConfigDTO>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_config(&self, cfg: &AppConfigDTO) -> Result<AppConfigDTO, String> {
+        let _ = std::fs::create_dir_all(self.hermes_home.join("state"));
+        let mut clean = cfg.clone();
+        clean.splash_url = clean.splash_url.trim().trim_end_matches('/').to_string();
+        if clean.splash_url.is_empty() {
+            clean.splash_url = default_splash_url();
+        }
+        let json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+        let tmp = self.config_path().with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, self.config_path()).map_err(|e| e.to_string())?;
+        if !clean.splash_launch_agent.trim().is_empty() {
+            *self.splash_label.lock().unwrap() = clean.splash_launch_agent.trim().to_string();
+        }
+        Ok(clean)
+    }
+
+    pub fn load_power_policy(&self) -> PowerPolicyDTO {
+        std::fs::read_to_string(self.policy_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<PowerPolicyDTO>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_power_policy(&self, policy: &PowerPolicyDTO) -> Result<PowerPolicyDTO, String> {
+        let _ = std::fs::create_dir_all(self.hermes_home.join("state"));
+        let mut clean = policy.clone();
+        clean.ac_gpu_share = clamp_gpu_share(clean.ac_gpu_share);
+        clean.high_batt_gpu_share = clamp_gpu_share(clean.high_batt_gpu_share);
+        clean.mid_batt_gpu_share = clamp_gpu_share(clean.mid_batt_gpu_share);
+        clean.low_batt_gpu_share = clamp_gpu_share(clean.low_batt_gpu_share);
+        clean.hysteresis = clean.hysteresis.clamp(0, 15);
+        clean.high_batt_threshold = clean.high_batt_threshold.clamp(35, 95);
+        clean.mid_batt_threshold = clean.mid_batt_threshold.clamp(10, clean.high_batt_threshold - 5);
+        clean.auto_unload_threshold = clean.auto_unload_threshold.clamp(5, 40);
+        if !matches!(clean.mode.as_str(), "auto" | "eco" | "perf") {
+            clean.mode = "auto".into();
+        }
+        let json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+        let tmp = self.policy_path().with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, self.policy_path()).map_err(|e| e.to_string())?;
+        Ok(clean)
+    }
+
+    pub fn reset_power_policy(&self) -> Result<PowerPolicyDTO, String> {
+        self.save_power_policy(&PowerPolicyDTO::default())
+    }
+
+    pub fn set_power_mode(&self, mode: &str) -> Result<PowerPolicyDTO, String> {
+        let mut pol = self.load_power_policy();
+        pol.mode = match mode {
+            "eco" | "perf" | "auto" => mode.to_string(),
+            _ => return Err("Mode invalide (attendu : auto, eco, perf)".into()),
+        };
+        let saved = self.save_power_policy(&pol)?;
+        self.apply_power_policy_now();
+        Ok(saved)
+    }
+
+    // MARK: Flag toggles
 
     pub fn is_splash_unloaded(&self) -> bool {
         self.splash_unloaded_path().exists()
     }
 
+    pub fn is_eco_forced(&self) -> bool {
+        self.eco_force_path().exists()
+    }
+
+    pub fn set_eco_forced(&self, enabled: bool) -> bool {
+        let _ = std::fs::create_dir_all(self.hermes_home.join("cache"));
+        if enabled {
+            let _ = std::fs::write(self.eco_force_path(), "1\n");
+        } else {
+            let _ = std::fs::remove_file(self.eco_force_path());
+        }
+        self.is_eco_forced()
+    }
+
+    pub fn is_discord_allowed_on_battery(&self) -> bool {
+        self.discord_allow_path().exists()
+    }
+
+    pub fn set_discord_allowed_on_battery(&self, allowed: bool) -> bool {
+        let _ = std::fs::create_dir_all(self.hermes_home.join("cache"));
+        if allowed {
+            let _ = std::fs::write(self.discord_allow_path(), "1\n");
+        } else {
+            let _ = std::fs::remove_file(self.discord_allow_path());
+        }
+        self.is_discord_allowed_on_battery()
+    }
+
+    pub fn is_launch_at_login(&self) -> bool {
+        let Ok(out) = Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :RunAtLoad", &self.menubar_plist_path().to_string_lossy()])
+            .output()
+        else {
+            return false;
+        };
+        String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("true")
+    }
+
+    pub fn set_launch_at_login(&self, enabled: bool) -> Result<bool, String> {
+        let plist = self.menubar_plist_path();
+        if !plist.exists() {
+            return Err("LaunchAgent ai.hermes.menubar.plist introuvable.".into());
+        }
+        let val = if enabled { "true" } else { "false" };
+        let status = Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", &format!("Set :RunAtLoad {val}"), &plist.to_string_lossy()])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            let _ = Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", &format!("Add :RunAtLoad bool {val}"), &plist.to_string_lossy()])
+                .status();
+        }
+        Ok(self.is_launch_at_login())
+    }
+
+    // MARK: GPU Share & Splash controls
+
     pub fn set_gpu_share(&self, percent: i64) -> i64 {
-        let clamped = percent.clamp(25, 100);
-        *self.gpu_share.lock().unwrap() = clamped;
+        let clamped = clamp_gpu_share(percent);
+        self.runtime.lock().unwrap().gpu_share = clamped;
         let _ = std::fs::create_dir_all(self.hermes_home.join("cache"));
         let _ = std::fs::write(
             self.hermes_home.join("cache/gpu_share"),
             format!("{clamped}\n"),
         );
+
+        let url = format!("{}/v1/gpu-share", self.load_config().splash_url.trim_end_matches('/'));
+        std::thread::spawn(move || {
+            if let Ok(client) = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+            {
+                let _ = client.post(url).json(&json!({ "percent": clamped })).send();
+            }
+        });
         clamped
     }
 
     pub fn get_gpu_share(&self) -> i64 {
-        *self.gpu_share.lock().unwrap()
+        self.runtime.lock().unwrap().gpu_share
     }
 
     pub fn unload_splash_sync(&self) {
-        if self.splash_label.is_empty() {
+        let label = self.splash_label();
+        if label.is_empty() {
             return;
         }
         let _ = std::fs::create_dir_all(self.hermes_home.join("cache"));
         let _ = std::fs::write(self.splash_unloaded_path(), "1\n");
         let uid = unsafe { libc::getuid() };
         let _ = Command::new("/bin/launchctl")
-            .args(["bootout", &format!("gui/{uid}/{}", self.splash_label)])
+            .args(["bootout", &format!("gui/{uid}/{label}")])
             .output();
     }
 
     pub fn load_splash_sync(&self) {
-        if self.splash_label.is_empty() {
+        let label = self.splash_label();
+        if label.is_empty() {
             return;
         }
         let _ = std::fs::remove_file(self.splash_unloaded_path());
         let uid = unsafe { libc::getuid() };
+        let plist = self.splash_plist();
         let boot = Command::new("/bin/launchctl")
-            .args(["bootstrap", &format!("gui/{uid}"), &self.splash_plist.to_string_lossy()])
+            .args(["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()])
             .output();
         if boot.map(|o| !o.status.success()).unwrap_or(true) {
             let _ = Command::new("/bin/launchctl")
-                .args(["kickstart", "-k", &format!("gui/{uid}/{}", self.splash_label)])
+                .args(["kickstart", "-k", &format!("gui/{uid}/{label}")])
                 .output();
         }
     }
@@ -150,21 +634,25 @@ impl DeckController {
     pub fn toggle_splash_unload(&self) -> bool {
         if self.is_splash_unloaded() {
             self.load_splash_sync();
+            self.runtime.lock().unwrap().auto_unloaded_by_policy = false;
             false
         } else {
             self.unload_splash_sync();
+            self.runtime.lock().unwrap().auto_unloaded_by_policy = false;
             true
         }
     }
 
     pub fn restart_splash(&self) {
-        if self.splash_label.is_empty() {
+        let label = self.splash_label();
+        if label.is_empty() {
             return;
         }
         let _ = std::fs::remove_file(self.splash_unloaded_path());
+        self.runtime.lock().unwrap().auto_unloaded_by_policy = false;
         let uid = unsafe { libc::getuid() };
         let _ = Command::new("/bin/launchctl")
-            .args(["kickstart", "-k", &format!("gui/{uid}/{}", self.splash_label)])
+            .args(["kickstart", "-k", &format!("gui/{uid}/{label}")])
             .output();
     }
 
@@ -193,21 +681,162 @@ impl DeckController {
         }
     }
 
+    pub fn apply_power_policy_now(&self) {
+        let policy = self.load_power_policy();
+        let power = read_power_details();
+        let splash_unloaded = self.is_splash_unloaded();
+        let splash_healthy = !splash_unloaded && check_tcp_open(&host_port_from_url(&self.load_config().splash_url));
+
+        let decision = {
+            let mut rt = self.runtime.lock().unwrap();
+            let active = rt
+                .last_inference_activity
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(10))
+                .unwrap_or(false);
+            let d = evaluate_power_policy(
+                &policy,
+                &power,
+                rt.last_band,
+                active,
+                splash_healthy,
+                splash_unloaded,
+                rt.auto_unloaded_by_policy,
+            );
+            rt.last_band = d.band;
+            d
+        };
+
+        if decision.should_unload {
+            self.runtime.lock().unwrap().auto_unloaded_by_policy = true;
+            self.unload_splash_sync();
+            return;
+        }
+        if decision.should_reload {
+            self.runtime.lock().unwrap().auto_unloaded_by_policy = false;
+            self.load_splash_sync();
+        }
+        if self.get_gpu_share() != decision.gpu_share && splash_healthy {
+            let _ = self.set_gpu_share(decision.gpu_share);
+        }
+    }
+
+    // MARK: Telemetry Snapshots
+
     pub async fn build_snapshot(
         &self,
         brain: &BrainDatabase,
         clients_count: usize,
     ) -> DeckSnapshotDTO {
+        let (snap, _, _, _) = self.collect_all(brain, clients_count).await;
+        snap
+    }
+
+    pub async fn build_full_state(
+        &self,
+        brain: &BrainDatabase,
+        phone_connected: bool,
+        phone_device_name: String,
+    ) -> DeckFullStateDTO {
+        let clients_count = if phone_connected { 1 } else { 0 };
+        let (snapshot, power, channels, inference_active) = self.collect_all(brain, clients_count).await;
+        let config = self.load_config();
+        let power_policy = self.load_power_policy();
+        let hosts = detect_all_reachable_hosts();
+        let mut companion_bound_hosts: Vec<String> = vec!["127.0.0.1".into()];
+        let mut companion_urls: Vec<String> = vec![format!("http://127.0.0.1:{}", config.companion_port)];
+        for (ip, _) in hosts {
+            companion_bound_hosts.push(ip.clone());
+            companion_urls.push(format!("http://{ip}:{}", config.companion_port));
+        }
+
+        DeckFullStateDTO {
+            snapshot,
+            power,
+            channels,
+            eco_forced: self.is_eco_forced(),
+            discord_allowed_on_battery: self.is_discord_allowed_on_battery(),
+            launch_at_login: self.is_launch_at_login(),
+            config,
+            power_policy,
+            companion_urls,
+            companion_bound_hosts,
+            phone_connected,
+            phone_device_name,
+            inference_active,
+        }
+    }
+
+    async fn collect_all(
+        &self,
+        brain: &BrainDatabase,
+        clients_count: usize,
+    ) -> (DeckSnapshotDTO, PowerDetailsDTO, ChannelsStatusDTO, bool) {
+        let cfg = self.load_config();
         let (ram_used, ram_total) = read_memory_gb();
         let cpu = read_cpu_percent();
         let (gpu_pct, gpu_mem) = read_gpu_stats();
-        let (batt_pct, on_ac, bypass, watts) = read_power_info();
+        let power = read_power_details();
         let gateway_running = check_tcp_open("127.0.0.1:8642");
-        let (splash_healthy, active_model, max_ctx) = probe_splash_models().await;
+        let (splash_healthy, active_model, max_ctx, raw_metrics) =
+            probe_splash(&cfg.splash_url).await;
+
+        let (decode_live, prefill_live, ttft_ms, itl_ms, decode_avg, prefill_avg, thermal_label, thermal_warning, inference_active, gpu_share) = {
+            let mut rt = self.runtime.lock().unwrap();
+            if let Some(m) = raw_metrics {
+                if let Some((d_tok, d_ms, p_tok, p_ms)) = rt.prev_metrics.as_ref().map(|prev| {
+                    (
+                        m.decode_tokens - prev.decode_tokens,
+                        m.decode_wall_ms - prev.decode_wall_ms,
+                        m.prefill_tokens - prev.prefill_tokens,
+                        m.prefill_wall_ms - prev.prefill_wall_ms,
+                    )
+                }) {
+                    if d_tok > 0.0 && d_ms > 5.0 {
+                        let rate = (d_tok / (d_ms / 1000.0)).clamp(0.0, 2000.0);
+                        rt.last_decode_live = Some(rate);
+                        rt.last_inference_activity = Some(std::time::Instant::now());
+                    }
+                    if p_tok > 0.0 && p_ms > 5.0 {
+                        let rate = (p_tok / (p_ms / 1000.0)).clamp(0.0, 50_000.0);
+                        rt.last_prefill_live = Some(rate);
+                        rt.last_inference_activity = Some(std::time::Instant::now());
+                    }
+                }
+                if m.gpu_share_percent >= 50 {
+                    rt.gpu_share = clamp_gpu_share(m.gpu_share_percent);
+                }
+                let active = rt
+                    .last_inference_activity
+                    .map(|t| t.elapsed() < std::time::Duration::from_secs(6))
+                    .unwrap_or(false);
+                let out = (
+                    if active { rt.last_decode_live } else { None },
+                    if active { rt.last_prefill_live } else { None },
+                    (m.ttft_p50_ms > 0.0).then_some(m.ttft_p50_ms),
+                    (m.itl_p50_ms > 0.0).then_some(m.itl_p50_ms),
+                    (m.decode_avg_tok_s > 0.0).then_some(m.decode_avg_tok_s),
+                    (m.prefill_avg_tok_s > 0.0).then_some(m.prefill_avg_tok_s),
+                    m.thermal_label.clone(),
+                    m.thermal_warning,
+                    active,
+                    rt.gpu_share,
+                );
+                rt.prev_metrics = Some(m);
+                out
+            } else {
+                (None, None, None, None, None, None, "Nominal".into(), false, false, rt.gpu_share)
+            }
+        };
+
         let bstats = brain.stats();
         let crons = self.list_crons();
+        let channels = ChannelsStatusDTO {
+            whatsapp_ok: check_tcp_open("127.0.0.1:3000"),
+            imessage_ok: check_imessage_ok(&crons),
+            discord_ok: power.on_ac || self.is_discord_allowed_on_battery(),
+        };
 
-        DeckSnapshotDTO {
+        let snap = DeckSnapshotDTO {
             timestamp: Utc::now().to_rfc3339(),
             host_name: host_display_name(),
             cpu_percent: cpu,
@@ -215,31 +844,32 @@ impl DeckController {
             gpu_mem_gb: gpu_mem,
             ram_used_gb: ram_used,
             ram_total_gb: ram_total,
-            power_watts: watts,
-            battery_percent: batt_pct,
-            on_ac,
-            bypass_active: bypass,
-            thermal_label: "Nominal".into(),
-            thermal_warning: false,
+            power_watts: power.system_load_watts,
+            battery_percent: power.percent,
+            on_ac: power.on_ac,
+            bypass_active: power.bypass_active,
+            thermal_label,
+            thermal_warning,
             gateway_running,
             splash_healthy,
             splash_unloaded: self.is_splash_unloaded(),
             active_engine: "Splash".into(),
             active_model,
             max_context_label: max_ctx,
-            gpu_share: self.get_gpu_share(),
-            decode_tok_s: None,
-            prefill_tok_s: None,
-            ttft_ms: None,
-            itl_ms: None,
-            decode_avg_tok_s: None,
-            prefill_avg_tok_s: None,
+            gpu_share,
+            decode_tok_s: decode_live,
+            prefill_tok_s: prefill_live,
+            ttft_ms,
+            itl_ms,
+            decode_avg_tok_s: decode_avg,
+            prefill_avg_tok_s: prefill_avg,
             brain_total: bstats.active,
             brain_archived: bstats.archived,
             brain_kind_counts: bstats.by_kind,
             cron_count: crons.len(),
             companion_clients_count: clients_count,
-        }
+        };
+        (snap, power, channels, inference_active)
     }
 
     // MARK: Crons (jobs.json)
@@ -409,6 +1039,27 @@ impl DeckController {
     }
 }
 
+fn check_imessage_ok(crons: &[CronJobDTO]) -> bool {
+    if let Some(c) = crons.iter().find(|c| c.name.contains("imsg")) {
+        return c.enabled && !c.last_status.contains("IMSG_NO_ACCESS");
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home).join("Library/Messages/chat.db").exists()
+}
+
+fn host_port_from_url(url: &str) -> String {
+    let trimmed = url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_port = trimmed.split('/').next().unwrap_or("127.0.0.1:8000");
+    if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:8000")
+    }
+}
+
 fn detect_splash_launch_agent(home: &str) -> Option<String> {
     let dir = PathBuf::from(home).join("Library/LaunchAgents");
     let rd = std::fs::read_dir(dir).ok()?;
@@ -426,7 +1077,7 @@ fn check_tcp_open(addr: &str) -> bool {
     let Ok(sa) = addr.parse::<std::net::SocketAddr>() else {
         return false;
     };
-    std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(250)).is_ok()
+    std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(220)).is_ok()
 }
 
 fn read_memory_gb() -> (f64, f64) {
@@ -483,7 +1134,6 @@ fn read_cpu_percent() -> f64 {
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         if line.starts_with("CPU usage:") {
-            // e.g. "CPU usage: 12.1% user, 9.4% sys, 78.5% idle"
             if let Some(idx) = line.find("idle") {
                 let before = line[..idx].trim();
                 if let Some(tok) = before.split(',').last() {
@@ -520,49 +1170,170 @@ fn read_gpu_stats() -> (f64, f64) {
     (util.clamp(0.0, 100.0), mem_bytes / 1_073_741_824.0)
 }
 
-fn read_power_info() -> (i64, bool, bool, f64) {
-    let Ok(out) = Command::new("/usr/sbin/ioreg")
-        .args(["-r", "-c", "AppleSmartBattery", "-w", "0"])
-        .output()
-    else {
-        return (100, true, false, 0.0);
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let parse_int = |key: &str| -> Option<i64> {
+pub fn parse_signed_i64(raw: &str) -> Option<i64> {
+    let t = raw.trim();
+    if let Ok(v) = t.parse::<i64>() {
+        return Some(v);
+    }
+    t.parse::<u64>().ok().map(|u| u as i64)
+}
+
+pub fn parse_apple_smart_battery(out: &str) -> PowerDetailsDTO {
+    if out.trim().is_empty() {
+        return PowerDetailsDTO::default();
+    }
+
+    let top_level = |key: &str| -> Option<String> {
         let needle = format!("\"{key}\" = ");
-        let pos = text.find(&needle)?;
-        let rest = &text[pos + needle.len()..];
+        for line in out.lines() {
+            if let Some(pos) = line.find(&needle) {
+                return Some(line[pos + needle.len()..].trim().to_string());
+            }
+        }
+        None
+    };
+
+    let dict_val = |dict_key: &str, field: &str| -> Option<i64> {
+        let dict_needle = format!("\"{dict_key}\" = {{");
+        let line = out.lines().find(|l| l.contains(&dict_needle))?;
+        let field_needle = format!("\"{field}\"=");
+        let pos = line.find(&field_needle)?;
+        let rest = &line[pos + field_needle.len()..];
         let num: String = rest
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '-')
             .collect();
-        num.parse::<i64>().ok()
+        parse_signed_i64(&num)
     };
-    let batt = parse_int("CurrentCapacity").unwrap_or(100);
-    let on_ac = text.contains("\"ExternalConnected\" = Yes");
-    let charging = text.contains("\"IsCharging\" = Yes");
-    let bypass = on_ac && !charging && batt >= 80;
-    let watts = parse_int("SystemPowerIn")
-        .map(|mw| (mw.abs() as f64) / 1000.0)
-        .unwrap_or(0.0);
-    (batt, on_ac, bypass, watts)
+
+    let on_ac = top_level("ExternalConnected").as_deref() == Some("Yes");
+    let is_charging = top_level("IsCharging").as_deref() == Some("Yes");
+    let pct = top_level("CurrentCapacity")
+        .and_then(|s| parse_signed_i64(&s))
+        .unwrap_or(100)
+        .clamp(0, 100);
+    let cycles = top_level("CycleCount")
+        .and_then(|s| parse_signed_i64(&s))
+        .unwrap_or(0);
+    let adapter_watts = dict_val("AdapterDetails", "Watts").unwrap_or(0);
+    let max_cap_mah = dict_val("BatteryData", "AppleRawMaxCapacity").unwrap_or(0);
+    let design_cap_mah = dict_val("BatteryData", "DesignCapacity").unwrap_or(0);
+    let health_percent = if design_cap_mah > 0 && max_cap_mah > 0 {
+        ((max_cap_mah as f64 / design_cap_mah as f64) * 100.0).round().clamp(0.0, 100.0) as i64
+    } else {
+        100
+    };
+
+    let sys_load_mw = dict_val("PowerTelemetryData", "SystemLoad").unwrap_or(0);
+    let sys_in_mw = dict_val("PowerTelemetryData", "SystemPowerIn").unwrap_or(0);
+    let batt_mw = dict_val("PowerTelemetryData", "BatteryPower").unwrap_or(0);
+    let volt_mv = dict_val("PowerTelemetryData", "SystemVoltageIn").unwrap_or(0);
+    let curr_ma = dict_val("PowerTelemetryData", "SystemCurrentIn").unwrap_or(0);
+
+    PowerDetailsDTO {
+        valid: true,
+        on_ac,
+        percent: pct,
+        is_charging,
+        bypass_active: on_ac && !is_charging && batt_mw.abs() < 500,
+        cycle_count: cycles,
+        adapter_watts,
+        system_load_watts: (sys_load_mw as f64 / 1000.0).max(0.0),
+        system_power_in_watts: (sys_in_mw as f64 / 1000.0).max(0.0),
+        battery_power_watts: batt_mw as f64 / 1000.0,
+        voltage_in_v: (volt_mv as f64 / 1000.0).max(0.0),
+        current_in_a: (curr_ma as f64 / 1000.0).max(0.0),
+        max_capacity_mah: max_cap_mah,
+        design_capacity_mah: design_cap_mah,
+        health_percent,
+    }
 }
 
-async fn probe_splash_models() -> (bool, String, String) {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(900))
-        .build();
-    let Ok(client) = client else {
-        return (false, String::new(), "—".into());
+fn read_power_details() -> PowerDetailsDTO {
+    let Ok(out) = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "AppleSmartBattery", "-w", "0"])
+        .output()
+    else {
+        return PowerDetailsDTO::default();
     };
-    let Ok(resp) = client.get("http://127.0.0.1:8000/v1/models").send().await else {
-        return (false, String::new(), "—".into());
+    parse_apple_smart_battery(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn prom_value(text: &str, key: &str) -> Option<f64> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with(&format!("{key} ")) || line.starts_with(&format!("{key}{{")) {
+            let val_str = line.rsplit(' ').next()?.trim();
+            if let Ok(v) = val_str.parse::<f64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_splash_metrics(text: &str) -> Option<SplashRawMetrics> {
+    if !text.contains("splash_") {
+        return None;
+    }
+    let dec_tok = prom_value(text, "splash_decode_output_tokens_total").unwrap_or(0.0);
+    let dec_wall = prom_value(text, "splash_decode_wall_milliseconds_total").unwrap_or(0.0);
+    let pre_tok = prom_value(text, "splash_prefill_input_tokens_total").unwrap_or(0.0);
+    let pre_wall = prom_value(text, "splash_prefill_wall_milliseconds_total").unwrap_or(0.0);
+
+    let (thermal_label, thermal_warning) = if prom_value(text, "splash_thermal_state{state=\"critical\"}").unwrap_or(0.0) > 0.5 {
+        ("Critique".to_string(), true)
+    } else if prom_value(text, "splash_thermal_state{state=\"serious\"}").unwrap_or(0.0) > 0.5 {
+        ("Chaud".to_string(), true)
+    } else if prom_value(text, "splash_thermal_state{state=\"fair\"}").unwrap_or(0.0) > 0.5 {
+        ("Tiède".to_string(), false)
+    } else {
+        ("Nominal".to_string(), false)
+    };
+
+    Some(SplashRawMetrics {
+        decode_tokens: dec_tok,
+        decode_wall_ms: dec_wall,
+        prefill_tokens: pre_tok,
+        prefill_wall_ms: pre_wall,
+        ttft_p50_ms: prom_value(text, "splash_ttft_p50_milliseconds").unwrap_or(0.0),
+        itl_p50_ms: prom_value(text, "splash_itl_p50_milliseconds").unwrap_or(0.0),
+        decode_avg_tok_s: prom_value(text, "splash_decode_tokens_per_second").unwrap_or(0.0),
+        prefill_avg_tok_s: prom_value(text, "splash_prefill_tokens_per_second").unwrap_or(0.0),
+        gpu_share_percent: prom_value(text, "splash_gpu_share_percent")
+            .map(|v| v.round() as i64)
+            .unwrap_or(100),
+        thermal_label,
+        thermal_warning,
+    })
+}
+
+async fn probe_splash(base_url: &str) -> (bool, String, String, Option<SplashRawMetrics>) {
+    let clean = base_url.trim().trim_end_matches('/');
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1000))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return (false, String::new(), "—".into(), None),
+    };
+
+    let raw_metrics = match client.get(format!("{clean}/metrics")).send().await {
+        Ok(r) if r.status().is_success() => r.text().await.ok().and_then(|t| parse_splash_metrics(&t)),
+        _ => None,
+    };
+
+    let Ok(resp) = client.get(format!("{clean}/v1/models")).send().await else {
+        return (raw_metrics.is_some(), String::new(), "—".into(), raw_metrics);
     };
     if !resp.status().is_success() {
-        return (false, String::new(), "—".into());
+        return (raw_metrics.is_some(), String::new(), "—".into(), raw_metrics);
     }
     let Ok(val) = resp.json::<Value>().await else {
-        return (true, String::new(), "—".into());
+        return (true, String::new(), "—".into(), raw_metrics);
     };
     let first = val.get("data").and_then(|d| d.as_array()).and_then(|a| a.first());
     let model = first
@@ -581,5 +1352,91 @@ async fn probe_splash_models() -> (bool, String, String) {
     } else {
         "—".into()
     };
-    (true, model, ctx_label)
+    (true, model, ctx_label, raw_metrics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_splash_prometheus_metrics() {
+        let sample = r#"
+# HELP splash_info info
+splash_info{runtime="native"} 1
+splash_thermal_state{state="nominal"} 1
+splash_thermal_state{state="serious"} 0
+splash_decode_output_tokens_total 1200
+splash_decode_wall_milliseconds_total 10000
+splash_prefill_input_tokens_total 5000
+splash_prefill_wall_milliseconds_total 6000
+splash_ttft_p50_milliseconds 142.5
+splash_itl_p50_milliseconds 10.2
+splash_decode_tokens_per_second 98.4
+splash_prefill_tokens_per_second 780.1
+splash_gpu_share_percent 85
+"#;
+        let m = parse_splash_metrics(sample).unwrap();
+        assert_eq!(m.decode_tokens, 1200.0);
+        assert_eq!(m.decode_avg_tok_s, 98.4);
+        assert_eq!(m.ttft_p50_ms, 142.5);
+        assert_eq!(m.gpu_share_percent, 85);
+        assert_eq!(m.thermal_label, "Nominal");
+        assert!(!m.thermal_warning);
+    }
+
+    #[test]
+    fn parses_apple_smart_battery_signed_uint64() {
+        // -2000 mW encoded as uint64
+        let neg = (-2000i64) as u64;
+        let sample = format!(
+            r#"
+"ExternalConnected" = Yes
+"IsCharging" = No
+"CurrentCapacity" = 90
+"CycleCount" = 42
+"AdapterDetails" = {{"Watts"=70}}
+"BatteryData" = {{"AppleRawMaxCapacity"=6000,"DesignCapacity"=6200}}
+"PowerTelemetryData" = {{"SystemLoad"=14500,"SystemPowerIn"=14800,"BatteryPower"={neg},"SystemVoltageIn"=20000,"SystemCurrentIn"=740}}
+"#
+        );
+        let p = parse_apple_smart_battery(&sample);
+        assert!(p.valid);
+        assert!(p.on_ac);
+        assert_eq!(p.percent, 90);
+        assert_eq!(p.adapter_watts, 70);
+        assert_eq!(p.system_load_watts, 14.5);
+        assert_eq!(p.battery_power_watts, -2.0);
+        assert!(!p.bypass_active);
+        assert_eq!(p.health_percent, 97);
+    }
+
+    #[test]
+    fn power_policy_handles_bands_hysteresis_and_auto_unload() {
+        let pol = PowerPolicyDTO::default();
+        let mut p = PowerDetailsDTO::default();
+        p.valid = true;
+        p.on_ac = false;
+        p.percent = 12;
+
+        let d1 = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, true, false, false);
+        assert!(d1.should_unload);
+
+        p.on_ac = true;
+        p.percent = 18;
+        let d2 = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, false, true, true);
+        assert!(d2.should_reload);
+        assert_eq!(d2.gpu_share, 100);
+
+        p.on_ac = false;
+        p.percent = 28; // within hysteresis of mid=25 + 5
+        let d3 = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, true, false, false);
+        assert_eq!(d3.band, BatteryBand::Low);
+        assert_eq!(d3.gpu_share, 50);
+
+        p.percent = 50;
+        let d4 = evaluate_power_policy(&pol, &p, BatteryBand::Mid, true, true, false, false);
+        assert_eq!(d4.band, BatteryBand::Mid);
+        assert_eq!(d4.gpu_share, 70); // 55 + 15 interactive boost
+    }
 }

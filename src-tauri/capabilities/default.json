@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default MOX Desktop capabilities",
-  "windows": ["main"],
+  "windows": ["main", "deck"],
   "permissions": [
     "core:default",
     "core:event:default",
