@@ -115,9 +115,17 @@ export interface ProjectDTO {
   managed: boolean;
 }
 
+export interface AvailableFolderDTO {
+  name: string;
+  path: string;
+  fileCount: number;
+  isGitRepo: boolean;
+}
+
 export interface ProjectsListResponse {
   projectsRoot: string;
   projects: ProjectDTO[];
+  availableFolders: AvailableFolderDTO[];
   sessionProjects: Record<string, string>;
 }
 
@@ -432,6 +440,16 @@ export async function createProject(
   description?: string
 ): Promise<{ ok: boolean; project: ProjectDTO; message?: string }> {
   return await apiRequest("POST", "/api/projects", { name, description: description || "" });
+}
+
+export async function openExistingFolder(
+  path: string
+): Promise<{ ok: boolean; project: ProjectDTO; message?: string }> {
+  return await apiRequest("POST", "/api/projects/open", { path });
+}
+
+export async function closeWorkspace(projectId: string): Promise<{ ok: boolean }> {
+  return await apiRequest("POST", `/api/projects/${encodeURIComponent(projectId)}/close`, {});
 }
 
 export async function setProjectsRoot(path: string): Promise<{ ok: boolean; projectsRoot: string; message?: string }> {

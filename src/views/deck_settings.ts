@@ -192,7 +192,7 @@ export function renderSettingsPanel(s: DeckSettingsState): string {
         <div class="panel-header">
           <div>
             <div class="panel-title">Paramètres</div>
-            <div class="panel-sub">MOX v4.1.0 — tous les réglages HermesDeck & MOX réunis</div>
+            <div class="panel-sub">MOX v4.2.0 — tous les réglages HermesDeck & MOX réunis</div>
           </div>
         </div>
 

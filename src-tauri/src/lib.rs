@@ -96,6 +96,33 @@ async fn quit_app(app: AppHandle) {
 }
 
 #[tauri::command]
+async fn pick_folder_dialog() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose folder with prompt "Choisir un dossier de travail MOX")"#,
+            ])
+            .output()
+            .map_err(|e| format!("Sélecteur macOS indisponible : {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if path.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(path))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn open_in_finder(path: String) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -532,6 +559,7 @@ pub fn run() {
             hide_deck_window,
             notify_theme_changed,
             quit_app,
+            pick_folder_dialog,
             open_in_finder,
             open_logs_dir,
             run_hermes_doctor,

@@ -5,6 +5,7 @@ import {
   apiGetBinaryBase64,
   apiRequest,
   bindSessionProject,
+  closeWorkspace,
   createProject,
   createSession,
   deleteSession,
@@ -14,6 +15,7 @@ import {
   listProjects,
   listSessions,
   onRunEvent,
+  openExistingFolder,
   resetPowerPolicy,
   respondApproval,
   saveBase64File,
@@ -29,6 +31,7 @@ import {
   stopChatRun,
   type ApprovalDTO,
   type ArtifactDTO,
+  type AvailableFolderDTO,
   type BrainMemoryDTO,
   type BrainStatsDTO,
   type CronJobDTO,
@@ -61,7 +64,6 @@ import {
   type PanelsState,
 } from "./views/panels";
 
-// Fast lightweight path for the macOS Menu Bar Deck Popover window
 if (new URLSearchParams(window.location.search).get("view") === "deck") {
   initDeckPopover();
 } else {
@@ -78,6 +80,20 @@ type ViewName =
   | "browser"
   | "deck"
   | "settings";
+
+const ICONS = {
+  chat: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+  inbox: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>`,
+  brain: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 7l3 3M17 7l-3 3M7 17l3-3M17 17l-3-3"/></svg>`,
+  crons: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>`,
+  sentinel: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
+  media: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`,
+  browser: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>`,
+  deck: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>`,
+  settings: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.63.16 1.15.61 1.38 1.22H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  folder: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;flex-shrink:0"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+  plus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+};
 
 function startMainApp() {
   const history: TelemetryHistory = { cpu: [], gpu: [], ram: [], decode: [], watts: [] };
@@ -99,25 +115,31 @@ function startMainApp() {
       expires_in: number;
       host_name: string;
     } | null,
-    newProjectOpen: false,
-    newProjectName: "",
-    newProjectDesc: "",
-    newProjectOpenChat: true,
-    assignModalSessionId: null as string | null,
+
+    // Unified Workspace Open/Create Modal
+    wsModalOpen: false,
+    wsModalNewName: "",
+    wsModalFilter: "",
+    wsMenuOpenId: null as string | null,
+
     toast: null as { text: string; err: boolean } | null,
 
+    // Antigravity Workspace + Playground state
     projectsRoot: "",
-    projects: [] as ProjectDTO[],
+    projects: [] as ProjectDTO[], // ONLY open workspaces
+    availableFolders: [] as AvailableFolderDTO[], // unopened folders in Projets-IA
     sessionProjects: {} as Record<string, string>,
     expandedProjects: new Set<string>(),
-    otherFoldersExpanded: false,
-    otherFoldersFilter: "",
+    sidebarSearch: "",
+    playgroundExpanded: true,
+    draftWorkspaceId: null as string | null, // active context when activeSession === null
 
     deckFull: null as DeckFullStateDTO | null,
 
     sessions: [] as SessionDTO[],
     activeSession: null as SessionDTO | null,
     activeRunId: null as string | null,
+    activeRunSessionId: null as string | null,
 
     chat: {
       messages: [] as MessageDTO[],
@@ -133,6 +155,9 @@ function startMainApp() {
       attachedFileName: null as string | null,
       hostName: "MacBook Pro",
       isOnline: false as boolean,
+      activeWorkspace: null as ProjectDTO | null,
+      workspaces: [] as ProjectDTO[],
+      isNewDraft: true as boolean,
       expandedThinking: new Set<string>(),
       expandedToolGroups: new Set<string>(),
       expandedTools: new Set<string>(),
@@ -199,27 +224,35 @@ function startMainApp() {
     });
   }
 
-  function getActiveProject(): ProjectDTO | null {
-    if (!state.activeSession) return null;
-    const pid = state.sessionProjects[state.activeSession.id];
-    if (!pid) return null;
-    return state.projects.find((p) => p.id === pid) ?? null;
+  function getActiveWorkspace(): ProjectDTO | null {
+    if (state.activeSession) {
+      const pid = state.sessionProjects[state.activeSession.id];
+      return pid ? state.projects.find((p) => p.id === pid) ?? null : null;
+    }
+    if (state.draftWorkspaceId) {
+      return state.projects.find((p) => p.id === state.draftWorkspaceId) ?? null;
+    }
+    return null;
   }
 
-  function syncInspectorProjectState() {
-    state.panels.activeProject = getActiveProject();
+  function syncWorkspaceContext() {
+    const ws = getActiveWorkspace();
+    state.chat.activeWorkspace = ws;
+    state.chat.workspaces = state.projects;
+    state.chat.isNewDraft = !state.activeSession;
+    state.panels.activeProject = ws;
     state.panels.allProjects = state.projects;
     state.panels.hasActiveSession = Boolean(state.activeSession);
   }
 
   async function refreshActiveProjectFiles() {
-    const proj = getActiveProject();
-    if (!proj) {
+    const ws = getActiveWorkspace();
+    if (!ws) {
       state.panels.activeProjectFiles = [];
       return;
     }
     try {
-      state.panels.activeProjectFiles = await listProjectFiles(proj.id);
+      state.panels.activeProjectFiles = await listProjectFiles(ws.id);
     } catch {
       state.panels.activeProjectFiles = [];
     }
@@ -242,11 +275,13 @@ function startMainApp() {
     };
   }
 
-  function renderSidebarProjectsAndSessions(): string {
+  function renderSidebarConvList(): string {
+    const q = state.sidebarSearch.trim().toLowerCase();
     const byProject = new Map<string, SessionDTO[]>();
     const freeSessions: SessionDTO[] = [];
 
     for (const s of state.sessions) {
+      if (q && !s.title.toLowerCase().includes(q)) continue;
       const pid = state.sessionProjects[s.id];
       if (pid && state.projects.some((p) => p.id === pid)) {
         const list = byProject.get(pid) ?? [];
@@ -257,45 +292,52 @@ function startMainApp() {
       }
     }
 
-    const activeProjects = state.projects.filter(
-      (p) => p.managed || (byProject.get(p.id)?.length ?? 0) > 0
-    );
-    const otherFolders = state.projects.filter(
-      (p) => !p.managed && (byProject.get(p.id)?.length ?? 0) === 0
-    );
-    const fq = state.otherFoldersFilter.trim().toLowerCase();
-    const filteredOther = fq
-      ? otherFolders.filter((p) => p.name.toLowerCase().includes(fq))
-      : otherFolders;
+    const sessionRow = (s: SessionDTO) => {
+      const isAct = state.activeSession?.id === s.id && state.view === "chat";
+      const isRun = state.activeRunSessionId === s.id && state.chat.isStreaming;
+      return `
+        <div class="session-row ${isAct ? "active" : ""}" data-select-session="${escapeHtml(s.id)}">
+          ${isRun ? `<span class="run-dot"></span>` : ""}
+          <span class="session-title">${escapeHtml(s.title)}</span>
+          <button class="session-del" data-del-session="${escapeHtml(s.id)}" title="Supprimer">✕</button>
+        </div>
+      `;
+    };
 
-    const sessionRow = (s: SessionDTO, isFree: boolean) => `
-      <div class="session-row ${state.activeSession?.id === s.id && state.view === "chat" ? "active" : ""}" data-select-session="${escapeHtml(s.id)}">
-        <span class="session-title">${escapeHtml(s.title)}</span>
-        ${isFree ? `<button class="session-act" data-assign-session="${escapeHtml(s.id)}" title="Rattacher à un projet">📁</button>` : ""}
-        <button class="session-del" data-del-session="${escapeHtml(s.id)}" title="Supprimer">✕</button>
-      </div>
-    `;
-
-    const projectsHtml = activeProjects
+    const workspacesHtml = state.projects
+      .filter((p) => !q || p.name.toLowerCase().includes(q) || (byProject.get(p.id)?.length ?? 0) > 0)
       .map((p) => {
         const pSessions = byProject.get(p.id) ?? [];
-        const expanded = state.expandedProjects.has(p.id) || pSessions.some((s) => s.id === state.activeSession?.id);
+        const expanded =
+          Boolean(q) ||
+          state.expandedProjects.has(p.id) ||
+          state.draftWorkspaceId === p.id ||
+          pSessions.some((s) => s.id === state.activeSession?.id);
+        const menuOpen = state.wsMenuOpenId === p.id;
         return `
-          <div class="proj-group">
-            <div class="proj-row" data-toggle-proj="${escapeHtml(p.id)}">
+          <div class="ws-group">
+            <div class="ws-row ${!state.activeSession && state.draftWorkspaceId === p.id && state.view === "chat" ? "selected" : ""}" data-toggle-ws="${escapeHtml(p.id)}">
               <span class="proj-caret">${expanded ? "▾" : "▸"}</span>
-              <span class="proj-name" title="${escapeHtml(p.path)}">${escapeHtml(p.name)}</span>
-              <span class="proj-count">${pSessions.length || ""}</span>
-              <button class="proj-mini-btn" data-new-chat-proj="${escapeHtml(p.id)}" title="Nouvelle conversation dans ${escapeHtml(p.name)}">+</button>
-              <button class="proj-mini-btn" data-open-proj-finder="${escapeHtml(p.path)}" title="Ouvrir dans le Finder">↗</button>
+              ${ICONS.folder}
+              <span class="ws-name" title="${escapeHtml(p.path)}">${escapeHtml(p.name)}</span>
+              <button class="ws-act" data-ws-new-chat="${escapeHtml(p.id)}" title="Nouvelle conversation dans ${escapeHtml(p.name)}">+</button>
+              <button class="ws-act" data-ws-menu-btn="${escapeHtml(p.id)}" title="Actions">⋯</button>
             </div>
             ${
+              menuOpen
+                ? `<div class="ws-menu">
+                    <button data-ws-finder="${escapeHtml(p.path)}">Ouvrir dans le Finder</button>
+                    <button data-ws-close="${escapeHtml(p.id)}">Fermer le workspace</button>
+                  </div>`
+                : ""
+            }
+            ${
               expanded
-                ? `<div class="proj-children">
+                ? `<div class="ws-children">
                     ${
                       pSessions.length > 0
-                        ? pSessions.map((s) => sessionRow(s, false)).join("")
-                        : `<div style="font-size:11px;color:var(--text-dim);padding:3px 6px;">Aucune conversation</div>`
+                        ? pSessions.map(sessionRow).join("")
+                        : `<div class="ws-empty">Aucune conversation</div>`
                     }
                   </div>`
                 : ""
@@ -305,65 +347,48 @@ function startMainApp() {
       })
       .join("");
 
-    const otherHtml =
-      otherFolders.length > 0
-        ? `<div class="proj-group" style="margin-top:4px">
-            <div class="proj-row" id="toggle-other-folders" style="color:var(--text-muted)">
-              <span class="proj-caret">${state.otherFoldersExpanded ? "▾" : "▸"}</span>
-              <span class="proj-name">Autres dossiers Projets-IA</span>
-              <span class="proj-count">${otherFolders.length}</span>
-            </div>
-            ${
-              state.otherFoldersExpanded
-                ? `<div class="proj-children">
-                    <input class="proj-filter-input" id="other-folders-filter" placeholder="Filtrer les dossiers…" value="${escapeHtml(state.otherFoldersFilter)}" />
-                    ${
-                      filteredOther.length > 0
-                        ? filteredOther
-                            .map(
-                              (p) => `<div class="proj-row" data-new-chat-proj="${escapeHtml(p.id)}" title="Démarrer une conversation dans ${escapeHtml(p.path)}">
-                                <span class="proj-name" style="color:var(--text-muted);font-weight:400">${escapeHtml(p.name)}</span>
-                                <button class="proj-mini-btn" data-new-chat-proj="${escapeHtml(p.id)}" title="Ouvrir une conversation">+</button>
-                              </div>`
-                            )
-                            .join("")
-                        : `<div style="font-size:11px;color:var(--text-dim);padding:3px 6px;">Aucun dossier.</div>`
-                    }
-                  </div>`
-                : ""
-            }
-          </div>`
-        : "";
-
     return `
-      <div class="sessions-header">
-        <span>Projets IA</span>
-        <span>${activeProjects.length}</span>
+      <div class="ws-section-head">
+        <span>Workspaces</span>
+        <button class="ws-head-btn" id="open-ws-modal-btn" title="Ouvrir ou créer un workspace">+</button>
       </div>
-      <div class="sessions-list">
-        ${projectsHtml || `<div style="font-size:11.5px;color:var(--text-dim);padding:4px 8px;">Aucun projet actif — clique sur + Projet.</div>`}
-        ${otherHtml}
-        <div class="sessions-header" style="margin-top:10px">
-          <span>Conversations libres</span>
-          <span>${freeSessions.length}</span>
-        </div>
-        ${
-          freeSessions.length > 0
-            ? freeSessions.map((s) => sessionRow(s, true)).join("")
-            : `<div style="font-size:11.5px;color:var(--text-dim);padding:4px 8px;">Aucune conversation libre.</div>`
-        }
+      ${
+        workspacesHtml ||
+        `<button class="ws-placeholder-btn" id="open-ws-empty-btn">+ Ouvrir un dossier projet…</button>`
+      }
+
+      <div class="ws-section-head" style="margin-top:14px">
+        <span id="toggle-playground-head" style="cursor:pointer;display:flex;align-items:center;gap:4px">
+          <span class="proj-caret">${state.playgroundExpanded ? "▾" : "▸"}</span>
+          <span>Playground</span>
+        </span>
+        <button class="ws-head-btn" id="playground-new-btn" title="Nouvelle conversation libre (sans projet)">+</button>
       </div>
+      ${
+        state.playgroundExpanded || q
+          ? freeSessions.length > 0
+            ? `<div class="ws-playground-list">${freeSessions.map(sessionRow).join("")}</div>`
+            : `<div class="ws-empty" style="padding:4px 8px">Aucune conversation libre</div>`
+          : ""
+      }
     `;
   }
 
+  function railBtn(view: ViewName, label: string, icon: string, badge?: string): string {
+    return `<button class="rail-btn ${state.view === view ? "active" : ""}" data-nav="${view}" title="${escapeHtml(label)}">
+      ${icon}
+      ${badge ? `<span class="rail-badge">${escapeHtml(badge)}</span>` : ""}
+    </button>`;
+  }
+
   function render() {
-    syncInspectorProjectState();
+    syncWorkspaceContext();
     const app = document.getElementById("app")!;
     const unread = state.panels.notifications.filter((n) => n.status === "unread").length;
-    const activeProj = getActiveProject();
+    const ws = state.chat.activeWorkspace;
 
     const titleMap: Record<ViewName, string> = {
-      chat: state.activeSession?.title || "MOX",
+      chat: state.activeSession ? state.activeSession.title : "Nouvelle conversation",
       inbox: "Inbox",
       brain: "Cerveau",
       crons: "Routines",
@@ -409,11 +434,11 @@ function startMainApp() {
     if (!state.showLeft) wsClasses.push("no-left");
     if (!state.showRight) wsClasses.push("no-right");
 
-    const topProjBadge =
-      state.view === "chat" && state.activeSession
-        ? activeProj
-          ? `<button class="proj-badge" id="topbar-proj-badge" title="${escapeHtml(activeProj.path)}">📁 ${escapeHtml(activeProj.name)}</button>`
-          : `<span class="proj-badge free">Chat libre</span>`
+    const breadcrumbHtml =
+      state.view === "chat"
+        ? ws
+          ? `<button class="proj-badge" id="topbar-proj-badge" title="${escapeHtml(ws.path)}">📁 ${escapeHtml(ws.name)}</button><span class="bc-sep">/</span>`
+          : `<span class="proj-badge free">✦ Playground</span><span class="bc-sep">/</span>`
         : "";
 
     app.innerHTML = `
@@ -426,7 +451,7 @@ function startMainApp() {
             </button>
           </div>
           <div class="topbar-center" data-tauri-drag-region>
-            ${topProjBadge}
+            ${breadcrumbHtml}
             <span class="topbar-title">${escapeHtml(titleMap[state.view])}</span>
             ${
               state.chat.isStreaming
@@ -441,33 +466,34 @@ function startMainApp() {
         </header>
 
         <div class="${wsClasses.join(" ")}">
+          <nav class="activity-rail">
+            <div class="rail-group">
+              ${railBtn("chat", "Conversations", ICONS.chat)}
+              ${railBtn("inbox", "Inbox", ICONS.inbox, unread > 0 ? String(unread) : undefined)}
+              ${railBtn("brain", "Cerveau", ICONS.brain)}
+              ${railBtn("crons", "Routines", ICONS.crons)}
+              ${railBtn("sentinel", "Sécurité Sentinel", ICONS.sentinel)}
+              ${railBtn("media", "Studio Photo", ICONS.media)}
+              ${railBtn("browser", "Navigateur isolé", ICONS.browser)}
+            </div>
+            <div class="rail-group">
+              ${railBtn("deck", "Deck & Énergie", ICONS.deck)}
+              ${railBtn("settings", "Paramètres", ICONS.settings)}
+            </div>
+          </nav>
+
           <aside class="sidebar">
-            <div class="brand-row">
+            <div class="sidebar-top">
               <div class="brand">
                 <span class="brand-dot ${state.chat.isOnline ? "online" : ""}"></span>
                 <span>MOX</span>
               </div>
-              <span class="tag">${state.chat.isOnline ? "local" : "off"}</span>
+              <button class="icon-btn bordered sm-sq" id="new-chat-btn" title="Nouvelle conversation (⌘N)">+</button>
             </div>
-            <div class="sidebar-actions">
-              <button class="new-chat-btn" id="new-chat-btn">
-                <span>+ Chat libre</span>
-                <span class="kbd">⌘N</span>
-              </button>
-              <button class="new-proj-btn" id="new-proj-btn" title="Créer un projet dans Projets-IA">+ Projet</button>
+            <input class="sidebar-search" id="sidebar-search-input" placeholder="Rechercher une conversation…" value="${escapeHtml(state.sidebarSearch)}" />
+            <div class="sessions-list" id="sidebar-conv-list">
+              ${renderSidebarConvList()}
             </div>
-            <nav class="nav-section">
-              ${navItem("chat", "Chat")}
-              ${navItem("inbox", "Inbox", unread > 0 ? String(unread) : undefined)}
-              ${navItem("brain", "Cerveau")}
-              ${navItem("crons", "Routines")}
-              ${navItem("sentinel", "Sécurité")}
-              ${navItem("media", "Studio Photo")}
-              ${navItem("browser", "Navigateur")}
-              ${navItem("deck", "Deck & Énergie")}
-              ${navItem("settings", "Paramètres")}
-            </nav>
-            ${renderSidebarProjectsAndSessions()}
           </aside>
 
           <main class="main-pane">${mainHtml}</main>
@@ -477,11 +503,11 @@ function startMainApp() {
       </div>
       ${state.paletteOpen ? renderPalette() : ""}
       ${state.qrModalOpen ? renderQRModal() : ""}
-      ${state.newProjectOpen ? renderNewProjectModal() : ""}
-      ${state.assignModalSessionId ? renderAssignModal() : ""}
+      ${state.wsModalOpen ? renderWorkspaceModal() : ""}
     `;
 
     bindEvents();
+    bindSidebarListEvents();
     bindInspectorEvents();
     if (state.view === "chat") {
       const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
@@ -489,18 +515,19 @@ function startMainApp() {
     }
   }
 
-  function navItem(view: ViewName, label: string, badge?: string): string {
-    return `<button class="nav-item ${state.view === view ? "active" : ""}" data-nav="${view}">
-      <span class="nav-item-left">${label}</span>
-      ${badge ? `<span class="badge">${badge}</span>` : ""}
-    </button>`;
+  function updateSidebarConvListOnly() {
+    const el = document.getElementById("sidebar-conv-list");
+    if (!el) return;
+    el.innerHTML = renderSidebarConvList();
+    bindSidebarListEvents();
   }
 
   function paletteCommands() {
     const base = [
-      { id: "new-chat", label: "Nouveau chat libre (sans projet)", hint: "⌘N", run: () => void handleNewChat(null) },
-      { id: "new-proj", label: "Créer un nouveau projet IA…", hint: "dossier", run: () => openNewProjectModal() },
-      { id: "go-chat", label: "Aller à Chat", hint: "vue", run: () => switchView("chat") },
+      { id: "new-draft", label: "Nouvelle conversation (brouillon)", hint: "⌘N", run: () => void startNewConversationDraft(state.draftWorkspaceId) },
+      { id: "new-free", label: "Nouveau chat Playground (sans dossier)", hint: "libre", run: () => void startNewConversationDraft(null) },
+      { id: "open-ws", label: "Ouvrir ou créer un Workspace…", hint: "dossier", run: openWorkspaceModal },
+      { id: "go-chat", label: "Aller à Conversations", hint: "vue", run: () => switchView("chat") },
       { id: "go-inbox", label: "Aller à Inbox", hint: "vue", run: () => switchView("inbox") },
       { id: "go-brain", label: "Aller à Cerveau", hint: "vue", run: () => switchView("brain") },
       { id: "go-crons", label: "Aller à Routines", hint: "vue", run: () => switchView("crons") },
@@ -514,11 +541,11 @@ function startMainApp() {
       { id: "toggle-left", label: "Afficher / masquer la barre latérale", hint: "⌘B", run: () => { state.showLeft = !state.showLeft; render(); } },
       { id: "toggle-right", label: "Afficher / masquer l'inspecteur", hint: "⌘J", run: () => { state.showRight = !state.showRight; render(); } },
     ];
-    const projItems = state.projects.slice(0, 12).map((p) => ({
-      id: `p:${p.id}`,
-      label: `Nouveau chat dans projet : ${p.name}`,
-      hint: "projet",
-      run: () => void handleNewChat(p.id),
+    const wsItems = state.projects.map((p) => ({
+      id: `ws:${p.id}`,
+      label: `Nouvelle conversation dans : ${p.name}`,
+      hint: "workspace",
+      run: () => void startNewConversationDraft(p.id),
     }));
     const sessionItems = state.sessions.slice(0, 12).map((s) => ({
       id: `s:${s.id}`,
@@ -527,7 +554,7 @@ function startMainApp() {
       run: () => void selectSessionById(s.id),
     }));
     const q = state.paletteQuery.toLowerCase().trim();
-    const all = [...base, ...projItems, ...sessionItems];
+    const all = [...base, ...wsItems, ...sessionItems];
     return q ? all.filter((c) => c.label.toLowerCase().includes(q)) : all;
   }
 
@@ -536,7 +563,7 @@ function startMainApp() {
     return `
       <div class="palette-backdrop" id="palette-backdrop">
         <div class="palette-modal">
-          <input class="palette-input" id="palette-input" placeholder="Commande, projet, vue ou conversation…" value="${escapeHtml(state.paletteQuery)}" autofocus />
+          <input class="palette-input" id="palette-input" placeholder="Commande, workspace, vue ou conversation…" value="${escapeHtml(state.paletteQuery)}" autofocus />
           <div class="palette-list">
             ${
               items.length === 0
@@ -582,64 +609,67 @@ function startMainApp() {
     `;
   }
 
-  function renderNewProjectModal(): string {
+  function renderWorkspaceModal(): string {
+    const fq = state.wsModalFilter.trim().toLowerCase();
+    const folders = fq
+      ? state.availableFolders.filter((f) => f.name.toLowerCase().includes(fq))
+      : state.availableFolders;
+    const rootLabel = state.projectsRoot || "~/Documents/Projets-IA";
+
     return `
-      <div class="palette-backdrop" id="new-proj-backdrop">
-        <div class="palette-modal" style="width:430px;padding:18px;display:flex;flex-direction:column;gap:12px;">
+      <div class="palette-backdrop" id="ws-modal-backdrop">
+        <div class="palette-modal ws-modal">
           <div class="row between">
-            <strong>Nouveau projet IA</strong>
-            <button class="btn sm" id="new-proj-cancel">Fermer</button>
+            <strong>Ouvrir ou créer un Workspace</strong>
+            <button class="btn sm" id="ws-modal-close">Fermer</button>
           </div>
-          <div class="metric-sub">Un dossier sera créé dans : <span style="font-family:var(--mono)">${escapeHtml(state.projectsRoot || "~/Documents/Projets-IA")}</span></div>
-          <input class="input" id="new-proj-name" placeholder="Nom du projet (ex. MonAppRust)" value="${escapeHtml(state.newProjectName)}" autofocus />
-          <input class="input" id="new-proj-desc" placeholder="Description courte (optionnel)" value="${escapeHtml(state.newProjectDesc)}" />
-          <label class="check-row">
-            <input type="checkbox" id="new-proj-open-chat" ${state.newProjectOpenChat ? "checked" : ""} />
-            Ouvrir immédiatement une conversation dans ce projet
-          </label>
-          <div class="row" style="justify-content:flex-end">
-            <button class="btn sm" id="new-proj-cancel-2">Annuler</button>
-            <button class="btn sm primary" id="new-proj-submit">Créer le projet</button>
+
+          <div class="ws-modal-block">
+            <div class="ws-modal-label">Créer un nouveau projet dans <span style="font-family:var(--mono)">${escapeHtml(rootLabel)}</span></div>
+            <div class="row">
+              <input class="input" id="ws-create-name" placeholder="Nom du projet (ex. MonAppRust)" value="${escapeHtml(state.wsModalNewName)}" autofocus />
+              <button class="btn primary" id="ws-create-submit">Créer & ouvrir</button>
+            </div>
+          </div>
+
+          <div class="ws-modal-block">
+            <div class="row between">
+              <span class="ws-modal-label">Ouvrir un dossier existant (${state.availableFolders.length})</span>
+            </div>
+            <input class="input" id="ws-folder-filter" placeholder="Filtrer les dossiers de Projets-IA…" value="${escapeHtml(state.wsModalFilter)}" />
+            <div class="ws-folder-list" id="ws-folder-list">
+              ${
+                folders.length > 0
+                  ? folders
+                      .map(
+                        (f) => `<button class="ws-folder-item" data-open-folder="${escapeHtml(f.path)}">
+                          <span class="row" style="min-width:0;flex:1">${ICONS.folder}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.name)}</span></span>
+                          <span class="kbd">${f.isGitRepo ? "git" : `${f.fileCount} fich.`}</span>
+                        </button>`
+                      )
+                      .join("")
+                  : `<div style="padding:12px;color:var(--text-dim);font-size:12px">Aucun dossier disponible correspondant.</div>`
+              }
+            </div>
+          </div>
+
+          <div class="row between" style="padding-top:8px;border-top:1px solid var(--border)">
+            <span class="metric-sub">Ou choisis n'importe quel dossier sur ton Mac :</span>
+            <button class="btn sm" id="ws-pick-mac-btn">Parcourir le Mac…</button>
           </div>
         </div>
       </div>
     `;
   }
 
-  function renderAssignModal(): string {
-    return `
-      <div class="palette-backdrop" id="assign-backdrop">
-        <div class="palette-modal" style="width:400px;padding:16px;display:flex;flex-direction:column;gap:10px;">
-          <div class="row between">
-            <strong>Rattacher à un projet</strong>
-            <button class="btn sm" id="assign-close">Fermer</button>
-          </div>
-          <div class="palette-list" style="max-height:260px">
-            <button class="palette-item" data-pick-assign="">
-              <span>Chat libre (aucun projet)</span>
-              <span class="kbd">libre</span>
-            </button>
-            ${state.projects
-              .map(
-                (p) => `<button class="palette-item" data-pick-assign="${escapeHtml(p.id)}">
-                  <span>${escapeHtml(p.name)}</span>
-                  <span class="kbd">${p.managed ? "projet" : "dossier"}</span>
-                </button>`
-              )
-              .join("")}
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  function openNewProjectModal() {
-    state.newProjectOpen = true;
-    state.newProjectName = "";
-    state.newProjectDesc = "";
-    state.newProjectOpenChat = true;
+  function openWorkspaceModal() {
+    state.wsMenuOpenId = null;
+    state.wsModalOpen = true;
+    state.wsModalNewName = "";
+    state.wsModalFilter = "";
+    void refreshProjects().then(() => render());
     render();
-    document.getElementById("new-proj-name")?.focus();
+    document.getElementById("ws-create-name")?.focus();
   }
 
   async function openQRModal() {
@@ -669,6 +699,7 @@ function startMainApp() {
 
   function switchView(v: ViewName) {
     state.view = v;
+    state.wsMenuOpenId = null;
     render();
     if (v === "inbox") void refreshInbox();
     if (v === "brain") void refreshBrain();
@@ -682,48 +713,31 @@ function startMainApp() {
     }
   }
 
-  async function handleNewChat(projectId: string | null = null) {
-    try {
-      let proj: ProjectDTO | null = null;
-      let sysPrompt: string | undefined;
-      if (projectId) {
-        proj = state.projects.find((p) => p.id === projectId) ?? null;
-        if (proj) {
-          sysPrompt = `Projet actif : « ${proj.name} ». Dossier de travail dédié : ${proj.path}. Place-toi dans ce dossier (cd "${proj.path}") pour toutes les commandes shell, créations, lectures ou modifications de fichiers de ce projet.`;
-        }
-      }
-      const sess = await createSession(
-        proj ? `${proj.name}` : undefined,
-        state.chat.activeProfile,
-        sysPrompt
-      );
-      if (projectId) {
-        await bindSessionProject(sess.id, projectId);
-        await refreshProjects();
-        const boundId = state.sessionProjects[sess.id];
-        if (boundId) state.expandedProjects.add(boundId);
-      }
-      state.sessions.unshift(sess);
-      state.activeSession = sess;
-      state.chat.messages = [];
-      state.chat.pendingApproval = null;
-      state.chat.commentary = "";
-      state.view = "chat";
-      await refreshActiveProjectFiles();
-      render();
-      document.getElementById("composer-input")?.focus();
-    } catch (e: any) {
-      showToast(String(e), true);
-    }
+  // Exact Antigravity behavior: opens a clean draft view WITHOUT creating an empty Hermes session.
+  async function startNewConversationDraft(workspaceId: string | null) {
+    state.activeSession = null;
+    state.draftWorkspaceId = workspaceId;
+    if (workspaceId) state.expandedProjects.add(workspaceId);
+    state.chat.messages = [];
+    state.chat.pendingApproval = null;
+    state.chat.commentary = "";
+    state.wsMenuOpenId = null;
+    state.view = "chat";
+    syncWorkspaceContext();
+    await refreshActiveProjectFiles();
+    render();
+    document.getElementById("composer-input")?.focus();
   }
 
   async function selectSessionById(id: string) {
     const sess = state.sessions.find((s) => s.id === id);
     if (!sess) return;
     state.activeSession = sess;
+    state.wsMenuOpenId = null;
     state.view = "chat";
     state.chat.pendingApproval = null;
     state.chat.commentary = "";
+    syncWorkspaceContext();
     await refreshActiveProjectFiles();
     render();
     try {
@@ -735,6 +749,7 @@ function startMainApp() {
     }
   }
 
+  // Deferred session creation happens only on the first message sent!
   async function sendMessage(overrideText?: string) {
     if (state.chat.isStreaming) return;
     const text = (overrideText ?? state.chat.draftText).trim();
@@ -742,13 +757,22 @@ function startMainApp() {
     if (!text && !img) return;
 
     try {
+      let targetWs = getActiveWorkspace();
       if (!state.activeSession) {
-        const created = await createSession(text.slice(0, 48) || "Nouvelle session", state.chat.activeProfile);
+        const title = (text || "Image jointe").replace(/\s+/g, " ").slice(0, 52);
+        const sysPrompt = targetWs
+          ? `Workspace actif : « ${targetWs.name} ». Dossier de travail dédié : ${targetWs.path}. Place-toi dans ce dossier (cd "${targetWs.path}") pour toutes les commandes shell, créations, lectures ou modifications de fichiers de ce projet (sauf demande explicite contraire de l'utilisateur).`
+          : undefined;
+        const created = await createSession(title, state.chat.activeProfile, sysPrompt);
+        if (targetWs) {
+          await bindSessionProject(created.id, targetWs.id);
+          state.sessionProjects[created.id] = targetWs.id;
+          state.expandedProjects.add(targetWs.id);
+        }
         state.sessions.unshift(created);
         state.activeSession = created;
       }
 
-      const activeProj = getActiveProject();
       const userMsg: MessageDTO = {
         id: `u_${Date.now()}`,
         role: "user",
@@ -774,6 +798,7 @@ function startMainApp() {
       state.chat.streamingStartedAt = Date.now();
       state.chat.commentary = "";
       state.chat.pendingApproval = null;
+      state.activeRunSessionId = state.activeSession.id;
       render();
       scrollChatToBottom();
 
@@ -783,12 +808,13 @@ function startMainApp() {
         imageDataUrl: img,
         reasoningEffort: state.chat.reasoningEffort,
         profile: state.chat.activeProfile,
-        projectId: activeProj?.id ?? null,
+        projectId: targetWs?.id ?? null,
       });
       state.activeRunId = runId;
     } catch (e: any) {
       state.chat.isStreaming = false;
       state.chat.streamingStartedAt = null;
+      state.activeRunSessionId = null;
       showToast(String(e), true);
       render();
     }
@@ -800,6 +826,7 @@ function startMainApp() {
     state.chat.streamingStartedAt = null;
     state.chat.commentary = "";
     state.activeRunId = null;
+    state.activeRunSessionId = null;
     render();
     if (rid) {
       try {
@@ -874,13 +901,12 @@ function startMainApp() {
         state.chat.pendingApproval = null;
         break;
       case "run_completed":
-        if (evt.final_response && !last.content.trim()) {
-          last.content = evt.final_response;
-        }
+        if (evt.final_response && !last.content.trim()) last.content = evt.final_response;
         state.chat.isStreaming = false;
         state.chat.streamingStartedAt = null;
         state.chat.commentary = "";
         state.activeRunId = null;
+        state.activeRunSessionId = null;
         void refreshSessions();
         void refreshActiveProjectFiles();
         break;
@@ -889,6 +915,7 @@ function startMainApp() {
         state.chat.streamingStartedAt = null;
         state.chat.commentary = "";
         state.activeRunId = null;
+        state.activeRunSessionId = null;
         showToast(evt.message || "Erreur pendant le run", true);
         break;
       case "run_cancelled":
@@ -896,6 +923,7 @@ function startMainApp() {
         state.chat.streamingStartedAt = null;
         state.chat.commentary = "";
         state.activeRunId = null;
+        state.activeRunSessionId = null;
         break;
       default:
         needsRender = false;
@@ -929,8 +957,9 @@ function startMainApp() {
       const res = await listProjects();
       state.projectsRoot = res.projectsRoot;
       state.projects = res.projects;
+      state.availableFolders = res.availableFolders ?? [];
       state.sessionProjects = res.sessionProjects;
-      syncInspectorProjectState();
+      syncWorkspaceContext();
     } catch {
       // ignore offline
     }
@@ -938,12 +967,7 @@ function startMainApp() {
 
   async function refreshSessions() {
     try {
-      state.sessions = await listSessions(state.chat.activeProfile, 50);
-      if (!state.activeSession && !state.chat.isStreaming && state.sessions.length > 0) {
-        state.activeSession = state.sessions[0];
-        state.chat.messages = await fetchSessionMessages(state.activeSession.id, state.chat.activeProfile);
-        await refreshActiveProjectFiles();
-      }
+      state.sessions = await listSessions(state.chat.activeProfile, 80);
     } catch {
       // ignore
     }
@@ -1028,88 +1052,73 @@ function startMainApp() {
     }
   }
 
-  function bindEvents() {
-    document.getElementById("toggle-left-btn")?.addEventListener("click", () => {
-      state.showLeft = !state.showLeft;
-      render();
-    });
-    document.getElementById("toggle-right-btn")?.addEventListener("click", () => {
-      state.showRight = !state.showRight;
-      render();
-    });
-    document.getElementById("theme-toggle-btn")?.addEventListener("click", toggleTheme);
-    document.getElementById("palette-btn")?.addEventListener("click", () => {
-      state.paletteOpen = true;
-      state.paletteQuery = "";
-      render();
-      document.getElementById("palette-input")?.focus();
-    });
-    document.getElementById("new-chat-btn")?.addEventListener("click", () => void handleNewChat(null));
-    document.getElementById("new-proj-btn")?.addEventListener("click", openNewProjectModal);
-
-    document.getElementById("topbar-proj-badge")?.addEventListener("click", () => {
-      const proj = getActiveProject();
-      if (proj) void invoke("open_in_finder", { path: proj.path });
+  function bindSidebarListEvents() {
+    document.getElementById("open-ws-modal-btn")?.addEventListener("click", openWorkspaceModal);
+    document.getElementById("open-ws-empty-btn")?.addEventListener("click", openWorkspaceModal);
+    document.getElementById("playground-new-btn")?.addEventListener("click", () => void startNewConversationDraft(null));
+    document.getElementById("toggle-playground-head")?.addEventListener("click", () => {
+      state.playgroundExpanded = !state.playgroundExpanded;
+      updateSidebarConvListOnly();
     });
 
-    document.querySelectorAll<HTMLElement>("[data-nav]").forEach((el) => {
-      el.addEventListener("click", () => switchView(el.dataset.nav as ViewName));
-    });
-
-    // Projects sidebar
-    document.querySelectorAll<HTMLElement>("[data-toggle-proj]").forEach((el) => {
+    document.querySelectorAll<HTMLElement>("[data-toggle-ws]").forEach((el) => {
       el.addEventListener("click", (e) => {
-        if ((e.target as HTMLElement).closest(".proj-mini-btn")) return;
-        const id = el.dataset.toggleProj!;
+        if ((e.target as HTMLElement).closest(".ws-act")) return;
+        const id = el.dataset.toggleWs!;
         if (state.expandedProjects.has(id)) state.expandedProjects.delete(id);
         else state.expandedProjects.add(id);
-        render();
+        state.wsMenuOpenId = null;
+        updateSidebarConvListOnly();
       });
     });
-    document.querySelectorAll<HTMLElement>("[data-new-chat-proj]").forEach((el) => {
+
+    document.querySelectorAll<HTMLElement>("[data-ws-new-chat]").forEach((el) => {
       el.addEventListener("click", (e) => {
         e.stopPropagation();
-        void handleNewChat(el.dataset.newChatProj!);
+        void startNewConversationDraft(el.dataset.wsNewChat!);
       });
     });
-    document.querySelectorAll<HTMLElement>("[data-open-proj-finder]").forEach((el) => {
+
+    document.querySelectorAll<HTMLElement>("[data-ws-menu-btn]").forEach((el) => {
       el.addEventListener("click", (e) => {
         e.stopPropagation();
-        void invoke("open_in_finder", { path: el.dataset.openProjFinder! });
+        const id = el.dataset.wsMenuBtn!;
+        state.wsMenuOpenId = state.wsMenuOpenId === id ? null : id;
+        updateSidebarConvListOnly();
       });
     });
-    document.getElementById("toggle-other-folders")?.addEventListener("click", () => {
-      state.otherFoldersExpanded = !state.otherFoldersExpanded;
-      render();
+
+    document.querySelectorAll<HTMLElement>("[data-ws-finder]").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.wsMenuOpenId = null;
+        void invoke("open_in_finder", { path: el.dataset.wsFinder! });
+        updateSidebarConvListOnly();
+      });
     });
-    const ofInput = document.getElementById("other-folders-filter") as HTMLInputElement | null;
-    if (ofInput) {
-      ofInput.addEventListener("input", () => {
-        const pos = ofInput.selectionStart ?? ofInput.value.length;
-        state.otherFoldersFilter = ofInput.value;
-        render();
-        const next = document.getElementById("other-folders-filter") as HTMLInputElement | null;
-        if (next) {
-          next.focus();
-          next.setSelectionRange(pos, pos);
+
+    document.querySelectorAll<HTMLElement>("[data-ws-close]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const id = el.dataset.wsClose!;
+        state.wsMenuOpenId = null;
+        try {
+          await closeWorkspace(id);
+          if (state.draftWorkspaceId === id) state.draftWorkspaceId = null;
+          await refreshProjects();
+          showToast("Workspace fermé (dossier intact sur disque)");
+          render();
+        } catch (e: any) {
+          showToast(String(e), true);
         }
       });
-    }
+    });
 
-    // Sessions
     document.querySelectorAll<HTMLElement>("[data-select-session]").forEach((el) => {
       el.addEventListener("click", (e) => {
-        if ((e.target as HTMLElement).closest("[data-del-session]") || (e.target as HTMLElement).closest("[data-assign-session]")) return;
+        if ((e.target as HTMLElement).closest("[data-del-session]")) return;
         void selectSessionById(el.dataset.selectSession!);
       });
     });
-    document.querySelectorAll<HTMLElement>("[data-assign-session]").forEach((el) => {
-      el.addEventListener("click", (e) => {
-        e.stopPropagation();
-        state.assignModalSessionId = el.dataset.assignSession!;
-        render();
-      });
-    });
+
     document.querySelectorAll<HTMLElement>("[data-del-session]").forEach((el) => {
       el.addEventListener("click", async (e) => {
         e.stopPropagation();
@@ -1128,84 +1137,127 @@ function startMainApp() {
         }
       });
     });
+  }
 
-    // New Project Modal
-    const closeNewProj = () => {
-      state.newProjectOpen = false;
+  function bindEvents() {
+    document.getElementById("toggle-left-btn")?.addEventListener("click", () => {
+      state.showLeft = !state.showLeft;
+      render();
+    });
+    document.getElementById("toggle-right-btn")?.addEventListener("click", () => {
+      state.showRight = !state.showRight;
+      render();
+    });
+    document.getElementById("theme-toggle-btn")?.addEventListener("click", toggleTheme);
+    document.getElementById("palette-btn")?.addEventListener("click", () => {
+      state.paletteOpen = true;
+      state.paletteQuery = "";
+      render();
+      document.getElementById("palette-input")?.focus();
+    });
+    document.getElementById("new-chat-btn")?.addEventListener("click", () => {
+      void startNewConversationDraft(getActiveWorkspace()?.id ?? null);
+    });
+    document.getElementById("topbar-proj-badge")?.addEventListener("click", () => {
+      const ws = getActiveWorkspace();
+      if (ws) void invoke("open_in_finder", { path: ws.path });
+    });
+
+    document.querySelectorAll<HTMLElement>("[data-nav]").forEach((el) => {
+      el.addEventListener("click", () => switchView(el.dataset.nav as ViewName));
+    });
+
+    const searchInp = document.getElementById("sidebar-search-input") as HTMLInputElement | null;
+    searchInp?.addEventListener("input", () => {
+      state.sidebarSearch = searchInp.value;
+      updateSidebarConvListOnly();
+    });
+
+    // Unified Workspace Modal
+    const closeWsModal = () => {
+      state.wsModalOpen = false;
       render();
     };
-    document.getElementById("new-proj-backdrop")?.addEventListener("click", (e) => {
-      if (e.target === e.currentTarget) closeNewProj();
+    document.getElementById("ws-modal-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) closeWsModal();
     });
-    document.getElementById("new-proj-cancel")?.addEventListener("click", closeNewProj);
-    document.getElementById("new-proj-cancel-2")?.addEventListener("click", closeNewProj);
-    const npName = document.getElementById("new-proj-name") as HTMLInputElement | null;
-    npName?.addEventListener("input", () => (state.newProjectName = npName.value));
-    const npDesc = document.getElementById("new-proj-desc") as HTMLInputElement | null;
-    npDesc?.addEventListener("input", () => (state.newProjectDesc = npDesc.value));
-    const npChk = document.getElementById("new-proj-open-chat") as HTMLInputElement | null;
-    npChk?.addEventListener("change", () => (state.newProjectOpenChat = npChk.checked));
-    const submitNewProject = async () => {
-      const name = state.newProjectName.trim();
+    document.getElementById("ws-modal-close")?.addEventListener("click", closeWsModal);
+    const wsNameInp = document.getElementById("ws-create-name") as HTMLInputElement | null;
+    wsNameInp?.addEventListener("input", () => (state.wsModalNewName = wsNameInp.value));
+    const submitCreateWs = async () => {
+      const name = state.wsModalNewName.trim();
       if (!name) return showToast("Entre un nom de projet", true);
       try {
-        const res = await createProject(name, state.newProjectDesc.trim());
-        state.newProjectOpen = false;
+        const res = await createProject(name);
+        state.wsModalOpen = false;
         await refreshProjects();
-        state.expandedProjects.add(res.project.id);
-        showToast(`Projet créé : ${res.project.name}`);
-        if (state.newProjectOpenChat) {
-          await handleNewChat(res.project.id);
-        } else {
-          render();
-        }
+        showToast(`Workspace créé : ${res.project.name}`);
+        await startNewConversationDraft(res.project.id);
       } catch (e: any) {
         showToast(String(e), true);
       }
     };
-    document.getElementById("new-proj-submit")?.addEventListener("click", () => void submitNewProject());
-    npName?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") void submitNewProject();
+    document.getElementById("ws-create-submit")?.addEventListener("click", () => void submitCreateWs());
+    wsNameInp?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") void submitCreateWs();
     });
-
-    // Assign Session Modal
-    const closeAssign = () => {
-      state.assignModalSessionId = null;
-      render();
-    };
-    document.getElementById("assign-backdrop")?.addEventListener("click", (e) => {
-      if (e.target === e.currentTarget) closeAssign();
+    const wsFilterInp = document.getElementById("ws-folder-filter") as HTMLInputElement | null;
+    wsFilterInp?.addEventListener("input", () => {
+      state.wsModalFilter = wsFilterInp.value;
+      const listEl = document.getElementById("ws-folder-list");
+      if (!listEl) return;
+      const fq = state.wsModalFilter.trim().toLowerCase();
+      const filtered = fq
+        ? state.availableFolders.filter((f) => f.name.toLowerCase().includes(fq))
+        : state.availableFolders;
+      listEl.innerHTML =
+        filtered.length > 0
+          ? filtered
+              .map(
+                (f) => `<button class="ws-folder-item" data-open-folder="${escapeHtml(f.path)}">
+                  <span class="row" style="min-width:0;flex:1">${ICONS.folder}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.name)}</span></span>
+                  <span class="kbd">${f.isGitRepo ? "git" : `${f.fileCount} fich.`}</span>
+                </button>`
+              )
+              .join("")
+          : `<div style="padding:12px;color:var(--text-dim);font-size:12px">Aucun dossier disponible correspondant.</div>`;
+      bindOpenFolderButtons();
     });
-    document.getElementById("assign-close")?.addEventListener("click", closeAssign);
-    document.querySelectorAll<HTMLElement>("[data-pick-assign]").forEach((el) => {
-      el.addEventListener("click", async () => {
-        const sid = state.assignModalSessionId;
-        const pid = el.dataset.pickAssign || null;
-        state.assignModalSessionId = null;
-        if (!sid) return render();
-        try {
-          await bindSessionProject(sid, pid);
-          await refreshProjects();
-          if (sid === state.activeSession?.id) await refreshActiveProjectFiles();
-          showToast(pid ? "Conversation rattachée au projet" : "Conversation déplacée en chat libre");
-          render();
-        } catch (e: any) {
-          showToast(String(e), true);
-        }
+    const bindOpenFolderButtons = () => {
+      document.querySelectorAll<HTMLElement>("[data-open-folder]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await openExistingFolder(btn.dataset.openFolder!);
+            state.wsModalOpen = false;
+            await refreshProjects();
+            showToast(`Workspace ouvert : ${res.project.name}`);
+            await startNewConversationDraft(res.project.id);
+          } catch (e: any) {
+            showToast(String(e), true);
+          }
+        });
       });
+    };
+    bindOpenFolderButtons();
+    document.getElementById("ws-pick-mac-btn")?.addEventListener("click", async () => {
+      try {
+        const picked = await invoke<string | null>("pick_folder_dialog");
+        if (!picked) return;
+        const res = await openExistingFolder(picked);
+        state.wsModalOpen = false;
+        await refreshProjects();
+        showToast(`Workspace ouvert : ${res.project.name}`);
+        await startNewConversationDraft(res.project.id);
+      } catch (e: any) {
+        showToast(String(e), true);
+      }
     });
 
     // QR Modal
     document.getElementById("qr-backdrop")?.addEventListener("click", (e) => {
-      if (e.target === e.currentTarget) {
-        state.qrModalOpen = false;
-        render();
-      }
+      if (e.target === e.currentTarget) { state.qrModalOpen = false; render(); }
     });
-    document.getElementById("qr-close-btn")?.addEventListener("click", () => {
-      state.qrModalOpen = false;
-      render();
-    });
+    document.getElementById("qr-close-btn")?.addEventListener("click", () => { state.qrModalOpen = false; render(); });
     document.getElementById("qr-regen-btn")?.addEventListener("click", () => void openQRModal());
     document.getElementById("qr-revoke-btn")?.addEventListener("click", async () => {
       try {
@@ -1219,10 +1271,7 @@ function startMainApp() {
 
     // Palette
     document.getElementById("palette-backdrop")?.addEventListener("click", (e) => {
-      if (e.target === e.currentTarget) {
-        state.paletteOpen = false;
-        render();
-      }
+      if (e.target === e.currentTarget) { state.paletteOpen = false; render(); }
     });
     const pInput = document.getElementById("palette-input") as HTMLInputElement | null;
     if (pInput) {
@@ -1238,19 +1287,15 @@ function startMainApp() {
       pInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
           const cmds = paletteCommands();
-          if (cmds[0]) {
-            state.paletteOpen = false;
-            cmds[0].run();
-          }
+          if (cmds[0]) { state.paletteOpen = false; cmds[0].run(); }
         }
       });
     }
     document.querySelectorAll<HTMLElement>("[data-palette-idx]").forEach((el) => {
       el.addEventListener("click", () => {
-        const idx = Number(el.dataset.paletteIdx);
         const cmds = paletteCommands();
         state.paletteOpen = false;
-        cmds[idx]?.run();
+        cmds[Number(el.dataset.paletteIdx)]?.run();
       });
     });
 
@@ -1270,6 +1315,24 @@ function startMainApp() {
     }
     document.getElementById("send-btn")?.addEventListener("click", () => void sendMessage());
     document.getElementById("stop-btn")?.addEventListener("click", () => void stopActiveRun());
+
+    document.getElementById("composer-workspace-select")?.addEventListener("change", async (e) => {
+      const val = (e.target as HTMLSelectElement).value;
+      if (val === "__new__") {
+        (e.target as HTMLSelectElement).value = state.draftWorkspaceId || "";
+        openWorkspaceModal();
+        return;
+      }
+      state.draftWorkspaceId = val || null;
+      syncWorkspaceContext();
+      await refreshActiveProjectFiles();
+      render();
+      document.getElementById("composer-input")?.focus();
+    });
+    document.getElementById("composer-ws-open")?.addEventListener("click", () => {
+      const ws = getActiveWorkspace();
+      if (ws) void invoke("open_in_finder", { path: ws.path });
+    });
 
     const steerInput = document.getElementById("steer-input") as HTMLInputElement | null;
     if (steerInput) {
@@ -1321,10 +1384,7 @@ function startMainApp() {
         } else {
           const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
           try {
-            const uploaded = await apiRequest<ArtifactDTO>("POST", "/api/artifacts/upload", {
-              filename: file.name,
-              base64Data: b64,
-            });
+            const uploaded = await apiRequest<ArtifactDTO>("POST", "/api/artifacts/upload", { filename: file.name, base64Data: b64 });
             state.chat.draftText = `${state.chat.draftText ? state.chat.draftText + "\n" : ""}Analyse le fichier ${uploaded.name}`;
             showToast(`Importé : ${uploaded.name}`);
             void refreshArtifacts();
@@ -1372,8 +1432,7 @@ function startMainApp() {
     document.querySelectorAll<HTMLElement>("[data-copy-b64]").forEach((el) => {
       el.addEventListener("click", async () => {
         try {
-          const raw = decodeURIComponent(escape(atob(el.dataset.copyB64!)));
-          await navigator.clipboard.writeText(raw);
+          await navigator.clipboard.writeText(decodeURIComponent(escape(atob(el.dataset.copyB64!))));
           showToast("Code copié");
         } catch {
           showToast("Copie impossible", true);
@@ -1383,9 +1442,7 @@ function startMainApp() {
     document.querySelectorAll<HTMLElement>("[data-copy-msg]").forEach((el) => {
       el.addEventListener("click", async () => {
         const msg = state.chat.messages.find((m) => m.id === el.dataset.copyMsg);
-        if (!msg) return;
-        await navigator.clipboard.writeText(msg.content);
-        showToast("Réponse copiée");
+        if (msg) { await navigator.clipboard.writeText(msg.content); showToast("Réponse copiée"); }
       });
     });
     document.querySelectorAll<HTMLElement>("[data-save-brain]").forEach((el) => {
@@ -1433,8 +1490,7 @@ function startMainApp() {
         if (!n) return;
         await apiRequest("PATCH", `/api/notifications/${id}`, { status: "read" }).catch(() => {});
         state.chat.draftText = `À propos de "${n.title}" (${n.message}) : `;
-        switchView("chat");
-        document.getElementById("composer-input")?.focus();
+        await startNewConversationDraft(null);
       });
     });
     document.querySelectorAll<HTMLElement>("[data-notif-archive]").forEach((el) => {
@@ -1484,8 +1540,7 @@ function startMainApp() {
     document.getElementById("crons-refresh")?.addEventListener("click", () => void refreshCrons());
     document.querySelectorAll<HTMLElement>("[data-cron-toggle]").forEach((el) => {
       el.addEventListener("click", async () => {
-        const enabled = el.dataset.cronEnabled === "1";
-        await apiRequest("POST", `/api/crons/${encodeURIComponent(el.dataset.cronToggle!)}/toggle`, { enabled });
+        await apiRequest("POST", `/api/crons/${encodeURIComponent(el.dataset.cronToggle!)}/toggle`, { enabled: el.dataset.cronEnabled === "1" });
         void refreshCrons();
       });
     });
@@ -1518,16 +1573,10 @@ function startMainApp() {
 
     // Media
     document.querySelectorAll<HTMLElement>("[data-media-tier]").forEach((el) => {
-      el.addEventListener("click", () => {
-        state.panels.mediaTier = el.dataset.mediaTier as "fast" | "ultra";
-        render();
-      });
+      el.addEventListener("click", () => { state.panels.mediaTier = el.dataset.mediaTier as "fast" | "ultra"; render(); });
     });
     document.querySelectorAll<HTMLElement>("[data-media-mode]").forEach((el) => {
-      el.addEventListener("click", () => {
-        state.panels.mediaMode = el.dataset.mediaMode as "generate" | "edit";
-        render();
-      });
+      el.addEventListener("click", () => { state.panels.mediaMode = el.dataset.mediaMode as "generate" | "edit"; render(); });
     });
     const mp = document.getElementById("media-prompt") as HTMLTextAreaElement | null;
     mp?.addEventListener("input", () => (state.panels.mediaPrompt = mp.value));
@@ -1631,8 +1680,7 @@ function startMainApp() {
     });
     document.querySelectorAll<HTMLInputElement>("[data-policy-key]").forEach((inp) => {
       inp.addEventListener("input", () => {
-        const key = inp.dataset.policyKey!;
-        const span = document.querySelector<HTMLElement>(`[data-policy-val="${key}"]`);
+        const span = document.querySelector<HTMLElement>(`[data-policy-val="${inp.dataset.policyKey!}"]`);
         if (span) span.textContent = `${inp.value}%`;
       });
     });
@@ -1773,18 +1821,10 @@ function startMainApp() {
     });
     document.getElementById("set-copy-url")?.addEventListener("click", async () => {
       const urls = state.deckFull?.companionUrls ?? [];
-      if (urls[0]) {
-        await navigator.clipboard.writeText(urls[0]);
-        showToast("URL copiée");
-      }
+      if (urls[0]) { await navigator.clipboard.writeText(urls[0]); showToast("URL copiée"); }
     });
     document.getElementById("set-gen-qr")?.addEventListener("click", async () => {
-      try {
-        state.qrData = await invoke("get_pairing_qr");
-        render();
-      } catch (e: any) {
-        showToast(String(e), true);
-      }
+      try { state.qrData = await invoke("get_pairing_qr"); render(); } catch (e: any) { showToast(String(e), true); }
     });
     document.getElementById("set-revoke-token")?.addEventListener("click", async () => {
       const msg = await invoke<string>("revoke_companion_token");
@@ -1795,7 +1835,7 @@ function startMainApp() {
   }
 
   function updateInspectorOnly() {
-    syncInspectorProjectState();
+    syncWorkspaceContext();
     const insp = document.querySelector(".inspector");
     if (!insp) return;
     insp.innerHTML = renderInspector(state.panels);
@@ -1804,33 +1844,15 @@ function startMainApp() {
 
   function bindInspectorEvents() {
     document.getElementById("insp-proj-finder")?.addEventListener("click", () => {
-      const proj = getActiveProject();
-      if (proj) void invoke("open_in_finder", { path: proj.path });
+      const ws = getActiveWorkspace();
+      if (ws) void invoke("open_in_finder", { path: ws.path });
     });
     document.getElementById("insp-proj-refresh")?.addEventListener("click", async () => {
       await refreshActiveProjectFiles();
       updateInspectorOnly();
     });
-    document.getElementById("insp-proj-detach")?.addEventListener("click", async () => {
-      if (!state.activeSession) return;
-      await bindSessionProject(state.activeSession.id, null);
-      await refreshProjects();
-      state.panels.activeProjectFiles = [];
-      showToast("Conversation passée en chat libre");
-      render();
-    });
-    document.getElementById("insp-assign-proj")?.addEventListener("change", async (e) => {
-      const pid = (e.target as HTMLSelectElement).value;
-      if (!pid || !state.activeSession) return;
-      await bindSessionProject(state.activeSession.id, pid);
-      await refreshProjects();
-      await refreshActiveProjectFiles();
-      showToast("Conversation rattachée au projet");
-      render();
-    });
     document.getElementById("gpu-slider")?.addEventListener("change", async (e) => {
-      const percent = Number((e.target as HTMLInputElement).value);
-      const res = await apiRequest<{ message: string }>("POST", "/api/deck/gpu-share", { percent });
+      const res = await apiRequest<{ message: string }>("POST", "/api/deck/gpu-share", { percent: Number((e.target as HTMLInputElement).value) });
       showToast(res.message);
       await refreshDeckFull();
       updateInspectorOnly();
@@ -1867,7 +1889,6 @@ function startMainApp() {
     });
   }
 
-  // Global keyboard shortcuts
   window.addEventListener("keydown", (e) => {
     const mod = e.metaKey || e.ctrlKey;
     if (mod && e.key.toLowerCase() === "k") {
@@ -1878,7 +1899,7 @@ function startMainApp() {
       if (state.paletteOpen) document.getElementById("palette-input")?.focus();
     } else if (mod && e.key.toLowerCase() === "n") {
       e.preventDefault();
-      void handleNewChat(null);
+      void startNewConversationDraft(getActiveWorkspace()?.id ?? null);
     } else if (mod && e.key.toLowerCase() === "b") {
       e.preventDefault();
       state.showLeft = !state.showLeft;
@@ -1888,11 +1909,11 @@ function startMainApp() {
       state.showRight = !state.showRight;
       render();
     } else if (e.key === "Escape") {
-      if (state.assignModalSessionId) {
-        state.assignModalSessionId = null;
-        render();
-      } else if (state.newProjectOpen) {
-        state.newProjectOpen = false;
+      if (state.wsMenuOpenId) {
+        state.wsMenuOpenId = null;
+        updateSidebarConvListOnly();
+      } else if (state.wsModalOpen) {
+        state.wsModalOpen = false;
         render();
       } else if (state.qrModalOpen) {
         state.qrModalOpen = false;
@@ -1929,6 +1950,7 @@ function startMainApp() {
       refreshInbox(),
       refreshArtifacts(),
     ]);
+    // Antigravity boot: open a fresh draft ready to write (never silently lock onto an old session)
     await refreshActiveProjectFiles();
     render();
 

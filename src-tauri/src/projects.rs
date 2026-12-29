@@ -4,6 +4,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectRecord {
     pub id: String,
@@ -13,6 +17,8 @@ pub struct ProjectRecord {
     #[serde(default)]
     pub description: String,
     pub created_at: String,
+    #[serde(default = "default_true")]
+    pub open: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,9 +47,19 @@ pub struct ProjectDTO {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AvailableFolderDTO {
+    pub name: String,
+    pub path: String,
+    pub file_count: usize,
+    pub is_git_repo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectsListResponse {
     pub projects_root: String,
     pub projects: Vec<ProjectDTO>,
+    pub available_folders: Vec<AvailableFolderDTO>,
     pub session_projects: BTreeMap<String, String>,
 }
 
@@ -133,22 +149,28 @@ impl ProjectsManager {
         Ok(canonical)
     }
 
+    /// Returns ONLY open workspaces (or ones still linked to at least one session) in `projects`,
+    /// and returns unopened direct subdirectories of `projects_root` in `available_folders`.
     pub fn list_projects(&self) -> ProjectsListResponse {
         let _g = self.lock.lock().unwrap();
         let store = self.load_unlocked();
         let root = PathBuf::from(&store.projects_root);
 
-        let mut out: Vec<ProjectDTO> = Vec::new();
-        let mut seen_folders: HashSet<String> = HashSet::new();
-        let mut seen_paths: HashSet<String> = HashSet::new();
+        let linked_ids: HashSet<String> = store.session_projects.values().cloned().collect();
+        let mut open_projects: Vec<ProjectDTO> = Vec::new();
+        let mut open_paths: HashSet<String> = HashSet::new();
+        let mut open_names_lower: HashSet<String> = HashSet::new();
 
         for rec in &store.projects {
+            if !rec.open && !linked_ids.contains(&rec.id) {
+                continue;
+            }
             let p = PathBuf::from(&rec.path);
             let exists = p.is_dir();
             let (file_count, is_git_repo) = inspect_dir_summary(&p);
-            seen_folders.insert(rec.folder_name.to_lowercase());
-            seen_paths.insert(rec.path.clone());
-            out.push(ProjectDTO {
+            open_paths.insert(rec.path.clone());
+            open_names_lower.insert(rec.folder_name.to_lowercase());
+            open_projects.push(ProjectDTO {
                 id: rec.id.clone(),
                 name: rec.name.clone(),
                 folder_name: rec.folder_name.clone(),
@@ -162,9 +184,9 @@ impl ProjectsManager {
             });
         }
 
-        // Auto-discover existing direct subdirectories inside projects_root
+        // Available unopened folders inside projects_root (used by the Open/Create modal only)
+        let mut available_folders: Vec<AvailableFolderDTO> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&root) {
-            let mut discovered: Vec<(String, PathBuf)> = Vec::new();
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.starts_with('.') {
@@ -175,32 +197,24 @@ impl ProjectsManager {
                     continue;
                 }
                 let path_str = p.to_string_lossy().to_string();
-                if seen_folders.contains(&name.to_lowercase()) || seen_paths.contains(&path_str) {
+                if open_paths.contains(&path_str) || open_names_lower.contains(&name.to_lowercase()) {
                     continue;
                 }
-                discovered.push((name, p));
-            }
-            discovered.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-            for (folder_name, p) in discovered {
                 let (file_count, is_git_repo) = inspect_dir_summary(&p);
-                out.push(ProjectDTO {
-                    id: format!("dir:{folder_name}"),
-                    name: folder_name.clone(),
-                    folder_name,
-                    path: p.to_string_lossy().to_string(),
-                    description: String::new(),
-                    created_at: String::new(),
-                    exists: true,
+                available_folders.push(AvailableFolderDTO {
+                    name,
+                    path: path_str,
                     file_count,
                     is_git_repo,
-                    managed: false,
                 });
             }
+            available_folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         }
 
         ProjectsListResponse {
             projects_root: store.projects_root,
-            projects: out,
+            projects: open_projects,
+            available_folders,
             session_projects: store.session_projects,
         }
     }
@@ -231,6 +245,7 @@ impl ProjectsManager {
             .find(|r| r.folder_name.eq_ignore_ascii_case(&folder_name) || r.path == target_str)
         {
             existing.name = display_name.to_string();
+            existing.open = true;
             if !desc.is_empty() {
                 existing.description = desc;
             }
@@ -247,6 +262,7 @@ impl ProjectsManager {
                 path: target_str,
                 description: desc,
                 created_at: Utc::now().to_rfc3339(),
+                open: true,
             };
             store.projects.insert(0, rec.clone());
             rec
@@ -266,6 +282,89 @@ impl ProjectsManager {
             is_git_repo,
             managed: true,
         })
+    }
+
+    /// Opens any existing directory on disk as an active workspace (never moves or deletes files).
+    pub fn open_existing_folder(&self, raw_path: &str) -> Result<ProjectDTO, String> {
+        let trimmed = raw_path.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err("Chemin de dossier invalide.".to_string());
+        }
+        let expanded = expand_tilde(trimmed);
+        let p = PathBuf::from(&expanded);
+        if !p.is_dir() {
+            return Err(format!("Dossier introuvable : {expanded}"));
+        }
+        let canonical = p
+            .canonicalize()
+            .unwrap_or_else(|_| p.clone())
+            .to_string_lossy()
+            .to_string();
+        let folder_name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| canonical.clone());
+
+        let _g = self.lock.lock().unwrap();
+        let mut store = self.load_unlocked();
+
+        let record = if let Some(existing) = store.projects.iter_mut().find(|r| {
+            let rp = Path::new(&r.path)
+                .canonicalize()
+                .map(|c| c.to_string_lossy().to_string())
+                .unwrap_or_else(|_| r.path.clone());
+            rp == canonical || r.path == expanded
+        }) {
+            existing.open = true;
+            existing.clone()
+        } else {
+            let id = format!(
+                "proj_{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..10]
+            );
+            let rec = ProjectRecord {
+                id,
+                name: folder_name.clone(),
+                folder_name,
+                path: canonical,
+                description: String::new(),
+                created_at: Utc::now().to_rfc3339(),
+                open: true,
+            };
+            store.projects.insert(0, rec.clone());
+            rec
+        };
+
+        self.save_unlocked(&store)?;
+        let (file_count, is_git_repo) = inspect_dir_summary(Path::new(&record.path));
+        Ok(ProjectDTO {
+            id: record.id,
+            name: record.name,
+            folder_name: record.folder_name,
+            path: record.path,
+            description: record.description,
+            created_at: record.created_at,
+            exists: true,
+            file_count,
+            is_git_repo,
+            managed: true,
+        })
+    }
+
+    /// Closes a workspace in the sidebar without ever deleting any file or folder on disk.
+    pub fn close_workspace(&self, project_id: &str) -> Result<(), String> {
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return Err("Identifiant de workspace manquant.".to_string());
+        }
+        let _g = self.lock.lock().unwrap();
+        let mut store = self.load_unlocked();
+        if let Some(rec) = store.projects.iter_mut().find(|r| r.id == pid) {
+            rec.open = false;
+            return self.save_unlocked(&store);
+        }
+        Err(format!("Workspace introuvable : {pid}"))
     }
 
     pub fn bind_session(&self, session_id: &str, project_id: Option<&str>) -> Result<(), String> {
@@ -290,9 +389,10 @@ impl ProjectsManager {
             let target_str = target.to_string_lossy().to_string();
             if let Some(existing) = store
                 .projects
-                .iter()
+                .iter_mut()
                 .find(|r| r.folder_name.eq_ignore_ascii_case(&clean_folder) || r.path == target_str)
             {
+                existing.open = true;
                 existing.id.clone()
             } else {
                 let id = format!(
@@ -308,14 +408,16 @@ impl ProjectsManager {
                         path: target_str,
                         description: String::new(),
                         created_at: Utc::now().to_rfc3339(),
+                        open: true,
                     },
                 );
                 id
             }
         } else {
-            if !store.projects.iter().any(|r| r.id == pid_raw) {
-                return Err(format!("Projet inconnu : {pid_raw}"));
-            }
+            let Some(rec) = store.projects.iter_mut().find(|r| r.id == pid_raw) else {
+                return Err(format!("Workspace inconnu : {pid_raw}"));
+            };
+            rec.open = true;
             pid_raw.to_string()
         };
 
@@ -328,8 +430,23 @@ impl ProjectsManager {
         if pid.is_empty() {
             return None;
         }
-        let list = self.list_projects();
-        list.projects.into_iter().find(|p| p.id == pid)
+        let _g = self.lock.lock().unwrap();
+        let store = self.load_unlocked();
+        let rec = store.projects.iter().find(|r| r.id == pid)?;
+        let p = PathBuf::from(&rec.path);
+        let (file_count, is_git_repo) = inspect_dir_summary(&p);
+        Some(ProjectDTO {
+            id: rec.id.clone(),
+            name: rec.name.clone(),
+            folder_name: rec.folder_name.clone(),
+            path: rec.path.clone(),
+            description: rec.description.clone(),
+            created_at: rec.created_at.clone(),
+            exists: p.is_dir(),
+            file_count,
+            is_git_repo,
+            managed: true,
+        })
     }
 
     pub fn get_project_for_session(&self, session_id: &str) -> Option<ProjectDTO> {
@@ -348,10 +465,10 @@ impl ProjectsManager {
     pub fn list_project_files(&self, project_id: &str) -> Result<Vec<ProjectFileEntry>, String> {
         let proj = self
             .get_project(project_id)
-            .ok_or_else(|| format!("Projet introuvable : {project_id}"))?;
+            .ok_or_else(|| format!("Workspace introuvable : {project_id}"))?;
         let p = Path::new(&proj.path);
         if !p.is_dir() {
-            return Err("Dossier du projet introuvable sur le disque.".to_string());
+            return Err("Dossier du workspace introuvable sur le disque.".to_string());
         }
         let rd = std::fs::read_dir(p).map_err(|e| format!("Lecture impossible : {e}"))?;
         let mut entries: Vec<ProjectFileEntry> = Vec::new();
@@ -385,7 +502,7 @@ impl ProjectsManager {
 
     pub fn workspace_instructions(project: &ProjectDTO) -> String {
         format!(
-            "Projet actif : « {} ». Dossier de travail dédié : {}. Place-toi dans ce dossier (cd \"{}\") pour toutes les commandes shell, créations, lectures ou modifications de fichiers de ce projet (sauf demande explicite contraire de l'utilisateur).",
+            "Workspace actif : « {} ». Dossier de travail dédié : {}. Place-toi dans ce dossier (cd \"{}\") pour toutes les commandes shell, créations, lectures ou modifications de fichiers de ce projet (sauf demande explicite contraire de l'utilisateur).",
             project.name, project.path, project.path
         )
     }
@@ -456,7 +573,7 @@ mod tests {
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "mox_proj_test_{label}_{}",
+            "mox_ws_test_{label}_{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -476,8 +593,8 @@ mod tests {
     }
 
     #[test]
-    fn create_discover_and_bind_project() {
-        let base = temp_dir("flow");
+    fn antigravity_workspaces_open_close_and_available_folders() {
+        let base = temp_dir("ag");
         let root = base.join("Projets-IA");
         std::fs::create_dir_all(root.join("ExistingApp")).unwrap();
         std::fs::write(root.join("ExistingApp").join("README.md"), "# hi").unwrap();
@@ -485,31 +602,42 @@ mod tests {
 
         let mgr = ProjectsManager::with_paths(base.join("state.json"), root.clone());
 
+        // Initially ZERO open workspaces, 1 available folder
         let initial = mgr.list_projects();
-        assert_eq!(initial.projects.len(), 1);
-        assert_eq!(initial.projects[0].id, "dir:ExistingApp");
-        assert!(!initial.projects[0].managed);
-        assert_eq!(initial.projects[0].file_count, 1);
+        assert_eq!(initial.projects.len(), 0);
+        assert_eq!(initial.available_folders.len(), 1);
+        assert_eq!(initial.available_folders[0].name, "ExistingApp");
 
-        let created = mgr.create_project("Alpha Bot", Some("Test workspace")).unwrap();
+        // Create a new workspace -> appears in open projects
+        let created = mgr.create_project("Alpha Bot", Some("Test")).unwrap();
         assert!(root.join("Alpha Bot").is_dir());
-        assert!(created.managed);
+        assert_eq!(mgr.list_projects().projects.len(), 1);
 
+        // Open ExistingApp -> moves from available_folders to open projects
+        let opened = mgr.open_existing_folder(&root.join("ExistingApp").to_string_lossy()).unwrap();
+        let after_open = mgr.list_projects();
+        assert_eq!(after_open.projects.len(), 2);
+        assert_eq!(after_open.available_folders.len(), 0);
+
+        // Bind session & unbind
         mgr.bind_session("sess_1", Some(&created.id)).unwrap();
-        let bound = mgr.get_project_for_session("sess_1").unwrap();
-        assert_eq!(bound.id, created.id);
-
-        // Promote auto-discovered folder when binding a session to it
-        mgr.bind_session("sess_2", Some("dir:ExistingApp")).unwrap();
-        let bound2 = mgr.get_project_for_session("sess_2").unwrap();
-        assert!(bound2.managed);
-        assert_eq!(bound2.folder_name, "ExistingApp");
-
-        // Unbind back to free chat
+        assert_eq!(mgr.get_project_for_session("sess_1").unwrap().id, created.id);
         mgr.bind_session("sess_1", None).unwrap();
         assert!(mgr.get_project_for_session("sess_1").is_none());
 
-        let files = mgr.list_project_files(&bound2.id).unwrap();
+        // Close workspace -> hidden from sidebar, folder still exists on disk, back in available_folders
+        mgr.close_workspace(&opened.id).unwrap();
+        assert!(root.join("ExistingApp").is_dir());
+        let after_close = mgr.list_projects();
+        assert_eq!(after_close.projects.len(), 1);
+        assert_eq!(after_close.available_folders.len(), 1);
+        assert_eq!(after_close.available_folders[0].name, "ExistingApp");
+
+        // Reopen existing -> reuses same ID
+        let reopened = mgr.open_existing_folder(&root.join("ExistingApp").to_string_lossy()).unwrap();
+        assert_eq!(reopened.id, opened.id);
+
+        let files = mgr.list_project_files(&opened.id).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "README.md");
 

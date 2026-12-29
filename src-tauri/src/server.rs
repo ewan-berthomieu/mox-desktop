@@ -85,10 +85,12 @@ fn build_router(state: CompanionState) -> Router {
         .route("/api/deck/splash/restart", post(handle_splash_restart))
         .route("/api/deck/gateway/toggle", post(handle_gateway_toggle))
         .route("/api/deck/gateway/restart", post(handle_gateway_restart))
-        // Projets IA (~/Documents/Projets-IA)
+        // Projets IA / Workspaces (~/Documents/Projets-IA)
         .route("/api/projects", get(handle_projects_list).post(handle_projects_create))
+        .route("/api/projects/open", post(handle_projects_open))
         .route("/api/projects/root", post(handle_projects_set_root))
         .route("/api/projects/bind", post(handle_projects_bind))
+        .route("/api/projects/{id}/close", post(handle_projects_close))
         .route("/api/projects/{id}/files", get(handle_projects_files))
         // Brain
         .route("/api/brain/stats", get(handle_brain_stats))
@@ -203,7 +205,7 @@ async fn handle_ping(State(state): State<CompanionState>) -> impl IntoResponse {
     .is_ok();
     Json(json!({
         "ok": true,
-        "version": "4.1.0",
+        "version": "4.2.0",
         "hostName": host_display_name(),
         "gatewayRunning": gw,
     }))
@@ -365,6 +367,32 @@ async fn handle_projects_create(
     match state.projects.create_project(&body.name, body.description.as_deref()) {
         Ok(proj) => (StatusCode::CREATED, Json(json!({ "ok": true, "project": proj }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenFolderReq {
+    path: String,
+}
+
+async fn handle_projects_open(
+    State(state): State<CompanionState>,
+    Json(body): Json<OpenFolderReq>,
+) -> impl IntoResponse {
+    match state.projects.open_existing_folder(&body.path) {
+        Ok(proj) => (StatusCode::OK, Json(json!({ "ok": true, "project": proj }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+async fn handle_projects_close(
+    State(state): State<CompanionState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let decoded = urlencoding::decode(&id).map(|s| s.into_owned()).unwrap_or(id);
+    match state.projects.close_workspace(&decoded) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "message": e }))).into_response(),
     }
 }
 

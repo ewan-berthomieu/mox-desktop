@@ -337,54 +337,35 @@ export function renderBrowserPanel(s: PanelsState): string {
 export function renderInspector(s: PanelsState): string {
   const snap = s.snapshot;
   const unread = s.notifications.filter((n) => n.status === "unread").slice(0, 3);
-  const projectCard = s.hasActiveSession
-    ? s.activeProject
-      ? `<div class="insp-card">
-          <div class="insp-title">
-            <span>Projet actif</span>
-            <span class="tag accent">${s.activeProject.isGitRepo ? "git" : "dossier"}</span>
-          </div>
-          <div style="font-weight:600;font-size:12.5px">${escapeHtml(s.activeProject.name)}</div>
-          <div style="font-family:var(--mono);font-size:10.5px;color:var(--text-muted);word-break:break-all">${escapeHtml(s.activeProject.path)}</div>
-          <div class="row wrap">
-            <button class="btn sm" id="insp-proj-finder">Finder</button>
-            <button class="btn sm" id="insp-proj-refresh">Actualiser</button>
-            <button class="btn sm" id="insp-proj-detach">Détacher</button>
-          </div>
-          ${
-            s.activeProjectFiles.length > 0
-              ? `<div class="proj-files-list">
-                  ${s.activeProjectFiles
-                    .slice(0, 18)
-                    .map(
-                      (f) => `<div class="proj-file-row">
-                        <span class="proj-file-ico">${f.isDir ? "▸" : "·"}</span>
-                        <span class="proj-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
-                        ${!f.isDir ? `<span class="proj-file-sz">${formatBytes(f.sizeBytes)}</span>` : ""}
-                      </div>`
-                    )
-                    .join("")}
-                </div>`
-              : `<div style="font-size:11.5px;color:var(--text-dim)">Dossier vide.</div>`
-          }
-        </div>`
-      : `<div class="insp-card">
-          <div class="insp-title">
-            <span>Contexte</span>
-            <span class="tag">Chat libre</span>
-          </div>
-          <div style="font-size:11.5px;color:var(--text-muted)">Conversation autonome sans dossier projet.</div>
-          ${
-            s.allProjects.length > 0
-              ? `<div class="row">
-                  <select class="pill-select" id="insp-assign-proj" style="flex:1;min-width:0">
-                    <option value="">Assigner à un projet…</option>
-                    ${s.allProjects.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join("")}
-                  </select>
-                </div>`
-              : ""
-          }
-        </div>`
+  const projectCard = s.activeProject
+    ? `<div class="insp-card">
+        <div class="insp-title">
+          <span>Fichiers du workspace</span>
+          <span class="tag accent">${s.activeProject.isGitRepo ? "git" : "dossier"}</span>
+        </div>
+        <div style="font-weight:600;font-size:12.5px">${escapeHtml(s.activeProject.name)}</div>
+        <div style="font-family:var(--mono);font-size:10.5px;color:var(--text-muted);word-break:break-all">${escapeHtml(s.activeProject.path)}</div>
+        <div class="row wrap">
+          <button class="btn sm" id="insp-proj-finder">Finder</button>
+          <button class="btn sm" id="insp-proj-refresh">Actualiser</button>
+        </div>
+        ${
+          s.activeProjectFiles.length > 0
+            ? `<div class="proj-files-list">
+                ${s.activeProjectFiles
+                  .slice(0, 22)
+                  .map(
+                    (f) => `<div class="proj-file-row">
+                      <span class="proj-file-ico">${f.isDir ? "▸" : "·"}</span>
+                      <span class="proj-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+                      ${!f.isDir ? `<span class="proj-file-sz">${formatBytes(f.sizeBytes)}</span>` : ""}
+                    </div>`
+                  )
+                  .join("")}
+              </div>`
+            : `<div style="font-size:11.5px;color:var(--text-dim)">Dossier vide.</div>`
+        }
+      </div>`
     : "";
 
   return `

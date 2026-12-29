@@ -1,4 +1,4 @@
-import type { ApprovalDTO, MessageDTO, ToolCallDTO } from "../api";
+import type { ApprovalDTO, MessageDTO, ProjectDTO, ToolCallDTO } from "../api";
 import { escapeHtml, formatTimer, humanizeToolName, renderMarkdown } from "../markdown";
 
 export interface ChatViewState {
@@ -15,6 +15,9 @@ export interface ChatViewState {
   attachedFileName: string | null;
   hostName: string;
   isOnline: boolean;
+  activeWorkspace: ProjectDTO | null;
+  workspaces: ProjectDTO[];
+  isNewDraft: boolean;
   expandedThinking: Set<string>;
   expandedToolGroups: Set<string>;
   expandedTools: Set<string>;
@@ -165,25 +168,50 @@ export function renderChatView(state: ChatViewState): string {
     `
     : "";
 
+  const ws = state.activeWorkspace;
+  const suggestionsHtml = ws
+    ? `
+        <button class="suggestion-card" data-suggestion="Analyse la structure de ce projet et résume son architecture.">
+          <div class="suggestion-title">Analyser le projet</div>
+          <div class="suggestion-desc">Architecture & fichiers clés</div>
+        </button>
+        <button class="suggestion-card" data-suggestion="Liste les fichiers importants et explique comment lancer ou compiler ce projet.">
+          <div class="suggestion-title">Prise en main</div>
+          <div class="suggestion-desc">Build, tests & commandes</div>
+        </button>
+        <button class="suggestion-card" data-suggestion="Vérifie l'état actuel du projet et propose les améliorations prioritaires.">
+          <div class="suggestion-title">Revue & prochaines étapes</div>
+          <div class="suggestion-desc">Qualité, bugs & roadmap</div>
+        </button>
+      `
+    : `
+        <button class="suggestion-card" data-suggestion="Fais-moi un bilan rapide de ma journée, mes rappels et mes priorités.">
+          <div class="suggestion-title">Bilan du jour</div>
+          <div class="suggestion-desc">Rappels, tâches et priorités</div>
+        </button>
+        <button class="suggestion-card" data-suggestion="Résume mes dernières factures et dépenses importantes.">
+          <div class="suggestion-title">Factures & budget</div>
+          <div class="suggestion-desc">Dernières dépenses détectées</div>
+        </button>
+        <button class="suggestion-card" data-suggestion="Quels sont mes mails urgents ou importants à traiter ?">
+          <div class="suggestion-title">Mails importants</div>
+          <div class="suggestion-desc">Tri Outlook en cours</div>
+        </button>
+      `;
+
   const bodyHtml =
     state.messages.length === 0
       ? `
         <div class="empty-state">
-          <div class="empty-logo">MOX</div>
-          <div class="empty-sub">${state.isOnline ? `Connecté à ${escapeHtml(state.hostName || "ton Mac")} · 100 % local` : "Serveur compagnon hors ligne — vérifiez HermesDeck"}</div>
+          <div class="empty-logo">${ws ? escapeHtml(ws.name) : "MOX"}</div>
+          <div class="empty-context-line">${
+            ws
+              ? `<span class="ctx-pill ws">Workspace</span><span class="ctx-path" title="${escapeHtml(ws.path)}">${escapeHtml(ws.path)}</span>`
+              : `<span class="ctx-pill">Playground</span><span>Conversation libre sans dossier projet</span>`
+          }</div>
+          <div class="empty-sub">${state.isOnline ? `Connecté à ${escapeHtml(state.hostName || "ton Mac")} · 100 % local` : "Serveur local MOX hors ligne"}</div>
           <div class="suggestion-grid">
-            <button class="suggestion-card" data-suggestion="Fais-moi un bilan rapide de ma journée, mes rappels et mes priorités.">
-              <div class="suggestion-title">Bilan du jour</div>
-              <div class="suggestion-desc">Rappels, tâches et priorités</div>
-            </button>
-            <button class="suggestion-card" data-suggestion="Résume mes dernières factures et dépenses importantes.">
-              <div class="suggestion-title">Factures & budget</div>
-              <div class="suggestion-desc">Dernières dépenses détectées</div>
-            </button>
-            <button class="suggestion-card" data-suggestion="Quels sont mes mails urgents ou importants à traiter ?">
-              <div class="suggestion-title">Mails importants</div>
-              <div class="suggestion-desc">Tri Outlook en cours</div>
-            </button>
+            ${suggestionsHtml}
           </div>
         </div>
       `
@@ -230,6 +258,7 @@ export function renderChatView(state: ChatViewState): string {
               <button class="icon-btn bordered" id="attach-btn" title="Joindre une image ou un fichier">+</button>
               <input type="file" id="attach-file-input" style="display:none" accept="image/*,.pdf,.txt,.md,.json,.csv" />
               <select class="pill-select" id="effort-select" title="Effort de réflexion">
+                <option value="none" ${state.reasoningEffort === "none" ? "selected" : ""}>Direct</option>
                 <option value="low" ${state.reasoningEffort === "low" ? "selected" : ""}>Low</option>
                 <option value="medium" ${state.reasoningEffort === "medium" ? "selected" : ""}>Medium</option>
                 <option value="high" ${state.reasoningEffort === "high" ? "selected" : ""}>High</option>
@@ -239,6 +268,21 @@ export function renderChatView(state: ChatViewState): string {
                 <option value="default" ${state.activeProfile === "default" ? "selected" : ""}>Principal</option>
                 <option value="discord-projet" ${state.activeProfile === "discord-projet" ? "selected" : ""}>discord-projet</option>
               </select>
+              ${
+                state.isNewDraft
+                  ? `<select class="pill-select workspace-select" id="composer-workspace-select" title="Contexte de la nouvelle conversation">
+                      <option value="" ${!ws ? "selected" : ""}>✦ Playground (sans dossier)</option>
+                      ${state.workspaces
+                        .map(
+                          (p) => `<option value="${escapeHtml(p.id)}" ${ws?.id === p.id ? "selected" : ""}>📁 ${escapeHtml(p.name)}</option>`
+                        )
+                        .join("")}
+                      <option value="__new__">+ Ouvrir / créer un projet…</option>
+                    </select>`
+                  : ws
+                    ? `<button class="ctx-pill ws clickable" id="composer-ws-open" title="${escapeHtml(ws.path)}">📁 ${escapeHtml(ws.name)}</button>`
+                    : `<span class="ctx-pill">✦ Playground</span>`
+              }
             </div>
             <div class="row">
               ${
