@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./styles.css";
 import {
   apiGetBinaryBase64,
@@ -50,6 +52,8 @@ const state = {
   theme: (localStorage.getItem("mox_theme") || "dark") as "dark" | "light",
   paletteOpen: false,
   paletteQuery: "",
+  qrModalOpen: false,
+  qrData: null as { svg: string; code: string; base_url: string; fallbacks: string[]; expires_in: number; host_name: string } | null,
   toast: null as { text: string; err: boolean } | null,
 
   sessions: [] as SessionDTO[],
@@ -243,6 +247,7 @@ function render() {
       </div>
     </div>
     ${state.paletteOpen ? renderPalette() : ""}
+    ${state.qrModalOpen ? renderQRModal() : ""}
   `;
 
   bindEvents();
@@ -270,6 +275,7 @@ function paletteCommands() {
     { id: "go-sentinel", label: "Aller à Sécurité Sentinel", hint: "vue", run: () => switchView("sentinel") },
     { id: "go-media", label: "Ouvrir Studio Photo", hint: "vue", run: () => switchView("media") },
     { id: "go-browser", label: "Ouvrir Navigateur isolé", hint: "vue", run: () => switchView("browser") },
+    { id: "pair-qr", label: "Appairer iPhone (QR code)", hint: "iOS", run: () => void openQRModal() },
     { id: "toggle-theme", label: `Passer en mode ${state.theme === "dark" ? "clair" : "sombre"}`, hint: "thème", run: toggleTheme },
     { id: "toggle-left", label: "Afficher / masquer la barre latérale", hint: "⌘B", run: () => { state.showLeft = !state.showLeft; render(); } },
     { id: "toggle-right", label: "Afficher / masquer l'inspecteur", hint: "⌘J", run: () => { state.showRight = !state.showRight; render(); } },
@@ -308,6 +314,44 @@ function renderPalette(): string {
       </div>
     </div>
   `;
+}
+
+function renderQRModal(): string {
+  const q = state.qrData;
+  return `
+    <div class="palette-backdrop" id="qr-backdrop">
+      <div class="palette-modal" style="width:380px;padding:18px;display:flex;flex-direction:column;gap:12px;align-items:center;text-align:center;">
+        <div class="row between" style="width:100%">
+          <strong>Appairer MOX iPhone</strong>
+          <button class="btn sm" id="qr-close-btn">Fermer</button>
+        </div>
+        ${
+          q
+            ? `<div style="background:#fff;padding:12px;border-radius:12px;line-height:0;">${q.svg}</div>
+               <div style="font-family:var(--mono);font-size:11.5px;color:var(--text-muted);word-break:break-all;">${escapeHtml(q.base_url)}</div>
+               ${q.fallbacks.length ? `<div style="font-family:var(--mono);font-size:10.5px;color:var(--text-dim);word-break:break-all;">${escapeHtml(q.fallbacks.join(" · "))}</div>` : ""}
+               <div style="font-size:11.5px;color:var(--text-dim)">Code à usage unique valide ${Math.round(q.expires_in / 60)} min</div>
+               <div class="row">
+                 <button class="btn sm" id="qr-regen-btn">Nouveau QR</button>
+                 <button class="btn sm danger" id="qr-revoke-btn">Révoquer jeton</button>
+               </div>`
+            : `<div style="padding:28px;color:var(--text-muted)">Génération du QR…</div>`
+        }
+      </div>
+    </div>
+  `;
+}
+
+async function openQRModal() {
+  state.qrModalOpen = true;
+  state.qrData = null;
+  render();
+  try {
+    state.qrData = await invoke("get_pairing_qr");
+  } catch (e: any) {
+    showToast(String(e), true);
+  }
+  render();
 }
 
 function autoResize(ta: HTMLTextAreaElement) {
@@ -682,6 +726,27 @@ function bindEvents() {
         showToast(String(err), true);
       }
     });
+  });
+
+  document.getElementById("qr-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) {
+      state.qrModalOpen = false;
+      render();
+    }
+  });
+  document.getElementById("qr-close-btn")?.addEventListener("click", () => {
+    state.qrModalOpen = false;
+    render();
+  });
+  document.getElementById("qr-regen-btn")?.addEventListener("click", () => void openQRModal());
+  document.getElementById("qr-revoke-btn")?.addEventListener("click", async () => {
+    try {
+      const msg = await invoke<string>("revoke_companion_token");
+      showToast(msg);
+      void openQRModal();
+    } catch (e: any) {
+      showToast(String(e), true);
+    }
   });
 
   // Palette events
@@ -1114,6 +1179,7 @@ function bindInspectorEvents() {
     const res = await apiRequest<{ message: string }>("POST", "/api/deck/gateway/restart", {});
     showToast(res.message);
   });
+  document.getElementById("insp-pair-qr")?.addEventListener("click", () => void openQRModal());
   document.querySelectorAll<HTMLElement>("[data-insp-notif]").forEach((el) => {
     el.addEventListener("click", () => switchView("inbox"));
   });
@@ -1152,7 +1218,10 @@ window.addEventListener("keydown", (e) => {
     state.showRight = !state.showRight;
     render();
   } else if (e.key === "Escape") {
-    if (state.paletteOpen) {
+    if (state.qrModalOpen) {
+      state.qrModalOpen = false;
+      render();
+    } else if (state.paletteOpen) {
       state.paletteOpen = false;
       render();
     } else if (state.chat.isStreaming) {
@@ -1173,6 +1242,7 @@ window.setInterval(() => {
 async function boot() {
   render();
   await onRunEvent(({ run_id, event }) => handleRunEvent(run_id, event));
+  await listen("mox://open-qr", () => void openQRModal());
   await Promise.all([refreshSnapshot(), refreshSessions(), refreshInbox(), refreshArtifacts()]);
   render();
 

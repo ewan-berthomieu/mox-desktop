@@ -379,6 +379,17 @@ export function renderInspector(s: PanelsState): string {
 
     <div class="insp-card">
       <div class="insp-title">
+        <span>Compagnon iPhone</span>
+        <span class="tag ${snap && snap.companionClientsCount > 0 ? "ok" : ""}">${snap && snap.companionClientsCount > 0 ? "Connecté" : "En attente"}</span>
+      </div>
+      <div style="font-size:11.5px;color:var(--text-muted)">
+        Serveur local intégré (:8742 · LAN / VPN / Bonjour).
+      </div>
+      <button class="btn sm primary" id="insp-pair-qr">Appairer iPhone (QR)</button>
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-title">
         <span>Modèle actif</span>
         <span class="tag">${escapeHtml(snap?.maxContextLabel || "1M")}</span>
       </div>

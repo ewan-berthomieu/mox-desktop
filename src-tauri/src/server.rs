@@ -1,0 +1,959 @@
+use crate::auth::{detect_all_reachable_hosts, host_display_name, CompanionAuth};
+use crate::brain::{BrainDatabase, UpsertOutcome};
+use crate::phone_hub::PhoneNodeHub;
+use crate::services::{
+    list_artifacts, read_artifact, save_artifact, synthesize_speech_local, LiveBrowserController,
+    MediaGenerateRequest, UltraMediaCoordinator,
+};
+use crate::telemetry::DeckController;
+use axum::{
+    body::Body,
+    extract::{Path, Query, Request, State, WebSocketUpgrade},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, patch, post},
+    Json, Router,
+};
+use base64::Engine;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+pub const COMPANION_PORT: u16 = 8742;
+
+#[derive(Clone)]
+pub struct CompanionState {
+    pub auth: Arc<CompanionAuth>,
+    pub brain: Arc<BrainDatabase>,
+    pub deck: Arc<DeckController>,
+    pub phone_hub: Arc<PhoneNodeHub>,
+    pub browser: Arc<LiveBrowserController>,
+    pub ultra_media: Arc<UltraMediaCoordinator>,
+    pub http: reqwest::Client,
+}
+
+async fn bearer_middleware(
+    State(state): State<CompanionState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if path == "/api/ping" || path == "/api/pair/exchange" {
+        return next.run(req).await;
+    }
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if !state.auth.validate_bearer(auth_header) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "message": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+fn build_router(state: CompanionState) -> Router {
+    Router::new()
+        // Public
+        .route("/api/ping", get(handle_ping))
+        .route("/api/pair/exchange", post(handle_pair_exchange))
+        // WebSocket Phone Node
+        .route("/ws/phone-node", get(handle_ws_phone_node))
+        // Deck Telemetry & Controls
+        .route("/api/deck/snapshot", get(handle_deck_snapshot))
+        .route("/api/deck/gpu-share", post(handle_gpu_share))
+        .route("/api/deck/splash/unload", post(handle_splash_unload))
+        .route("/api/deck/splash/restart", post(handle_splash_restart))
+        .route("/api/deck/gateway/toggle", post(handle_gateway_toggle))
+        .route("/api/deck/gateway/restart", post(handle_gateway_restart))
+        // Brain
+        .route("/api/brain/stats", get(handle_brain_stats))
+        .route("/api/brain/memories", get(handle_brain_list).post(handle_brain_create))
+        .route(
+            "/api/brain/memories/{id}",
+            patch(handle_brain_update)
+                .post(handle_brain_update)
+                .delete(handle_brain_delete),
+        )
+        .route("/api/brain/sync-iphone", post(handle_brain_sync_iphone))
+        .route("/api/brain/ingest", post(handle_brain_ingest))
+        .route("/api/brain/forget-topic", post(handle_brain_forget_topic))
+        .route("/api/brain/export", get(handle_brain_export))
+        // Crons
+        .route("/api/crons", get(handle_crons_list))
+        .route("/api/crons/create", post(handle_crons_create))
+        .route("/api/crons/{id}", delete(handle_crons_delete))
+        .route("/api/crons/{id}/run", post(handle_crons_run))
+        .route("/api/crons/{id}/toggle", post(handle_crons_toggle))
+        // Notifications
+        .route("/api/notifications", get(handle_notif_list).post(handle_notif_create))
+        .route("/api/notifications/read-all", post(handle_notif_read_all))
+        .route(
+            "/api/notifications/{id}",
+            patch(handle_notif_update).post(handle_notif_update),
+        )
+        // Phone Node MCP bridge
+        .route("/api/phone/status", get(handle_phone_status))
+        .route("/api/phone/invoke", post(handle_phone_invoke))
+        // Sentinel
+        .route("/api/sentinel/rules", get(handle_sentinel_rules).post(handle_sentinel_upsert))
+        .route("/api/sentinel/rules/{pattern}", delete(handle_sentinel_delete))
+        .route("/api/sentinel/audit", get(handle_sentinel_audit))
+        // Artifacts
+        .route("/api/artifacts", get(handle_artifacts_list))
+        .route("/api/artifacts/upload", post(handle_artifacts_upload))
+        .route("/api/artifacts/file/{name}", get(handle_artifacts_file))
+        // Live Browser
+        .route("/api/browser/status", get(handle_browser_status))
+        .route("/api/browser/screenshot", get(handle_browser_screenshot))
+        .route("/api/browser/navigate", post(handle_browser_navigate))
+        .route("/api/browser/action", post(handle_browser_action))
+        // Voice
+        .route("/api/voice/tts", post(handle_voice_tts))
+        .route("/api/voice/chat", post(handle_voice_chat))
+        // Coaching & Media
+        .route("/api/coaching/summary", get(handle_coaching_summary))
+        .route("/api/media/status", get(handle_media_status))
+        .route("/api/media/generate", post(handle_media_generate))
+        .route("/api/media/restore-llm", post(handle_media_restore_llm))
+        // Health & Share
+        .route("/api/health/sync", post(handle_health_sync))
+        .route("/api/share", post(handle_share))
+        // Hermes Agent zero-buffering proxy (/api/hermes/* -> 127.0.0.1:8642/*)
+        .route("/api/hermes/{*rest}", axum::routing::any(handle_hermes_proxy))
+        .layer(middleware::from_fn_with_state(state.clone(), bearer_middleware))
+        .with_state(state)
+}
+
+async fn bind_and_serve(addr_str: String, router: Router) -> bool {
+    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(listener) = TcpListener::bind(addr).await else {
+        return false;
+    };
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    true
+}
+
+/// Starts the Companion Server on 127.0.0.1:8742 + all active VPN/LAN IPv4 interfaces.
+/// Never binds to 0.0.0.0. Watches every 15s for DHCP/VPN changes.
+pub async fn start_companion_server(state: CompanionState) {
+    let router = build_router(state.clone());
+    let mut bound: HashSet<String> = HashSet::new();
+
+    let lo = format!("127.0.0.1:{COMPANION_PORT}");
+    if bind_and_serve(lo.clone(), router.clone()).await {
+        bound.insert(lo);
+    }
+
+    for (ip, _) in detect_all_reachable_hosts() {
+        let target = format!("{ip}:{COMPANION_PORT}");
+        if bind_and_serve(target.clone(), router.clone()).await {
+            bound.insert(target);
+        }
+    }
+
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            for (ip, _) in detect_all_reachable_hosts() {
+                let target = format!("{ip}:{COMPANION_PORT}");
+                if !bound.contains(&target) && bind_and_serve(target.clone(), router.clone()).await {
+                    bound.insert(target);
+                }
+            }
+        }
+    });
+}
+
+// MARK: Handlers
+
+async fn handle_ping(State(state): State<CompanionState>) -> impl IntoResponse {
+    let gw = std::net::TcpStream::connect_timeout(
+        &format!("127.0.0.1:{}", state.auth.read_hermes_api_port()).parse().unwrap(),
+        Duration::from_millis(200),
+    )
+    .is_ok();
+    Json(json!({
+        "ok": true,
+        "version": "4.0.0",
+        "hostName": host_display_name(),
+        "gatewayRunning": gw,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairExchangeReq {
+    pair_code: String,
+    #[allow(dead_code)]
+    device_name: Option<String>,
+}
+
+async fn handle_pair_exchange(
+    State(state): State<CompanionState>,
+    Json(body): Json<PairExchangeReq>,
+) -> impl IntoResponse {
+    if !state.auth.consume_pairing_code(&body.pair_code) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "message": "Code d'appairage invalide ou expiré" })),
+        )
+            .into_response();
+    }
+    let token = state.auth.load_or_create_token();
+    Json(json!({
+        "token": token,
+        "hostName": host_display_name(),
+        "apiVersion": "1",
+    }))
+    .into_response()
+}
+
+async fn handle_ws_phone_node(
+    State(state): State<CompanionState>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let hub = Arc::clone(&state.phone_hub);
+    ws.on_upgrade(move |socket| async move {
+        hub.handle_socket(socket).await;
+    })
+}
+
+async fn handle_deck_snapshot(State(state): State<CompanionState>) -> impl IntoResponse {
+    let clients = if state.phone_hub.current_status().connected { 1 } else { 0 };
+    let snap = state.deck.build_snapshot(&state.brain, clients).await;
+    Json(snap)
+}
+
+#[derive(Deserialize)]
+struct GpuShareReq {
+    percent: i64,
+}
+
+async fn handle_gpu_share(
+    State(state): State<CompanionState>,
+    Json(body): Json<GpuShareReq>,
+) -> impl IntoResponse {
+    let c = state.deck.set_gpu_share(body.percent);
+    Json(json!({ "ok": true, "message": format!("Plafond GPU : {c}%") }))
+}
+
+async fn handle_splash_unload(State(state): State<CompanionState>) -> impl IntoResponse {
+    let unloaded = state.deck.toggle_splash_unload();
+    Json(json!({
+        "ok": true,
+        "message": if unloaded { "Modèle déchargé" } else { "Chargement du modèle" }
+    }))
+}
+
+async fn handle_splash_restart(State(state): State<CompanionState>) -> impl IntoResponse {
+    state.deck.restart_splash();
+    Json(json!({ "ok": true, "message": "Redémarrage du moteur lancé" }))
+}
+
+async fn handle_gateway_toggle(State(state): State<CompanionState>) -> impl IntoResponse {
+    let started = state.deck.toggle_gateway();
+    Json(json!({
+        "ok": true,
+        "message": if started { "Démarrage gateway demandé" } else { "Pause gateway demandée" }
+    }))
+}
+
+async fn handle_gateway_restart(State(state): State<CompanionState>) -> impl IntoResponse {
+    state.deck.restart_gateway();
+    Json(json!({ "ok": true, "message": "Redémarrage gateway demandé" }))
+}
+
+async fn handle_brain_stats(State(state): State<CompanionState>) -> impl IntoResponse {
+    Json(state.brain.stats())
+}
+
+async fn handle_brain_list(
+    State(state): State<CompanionState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let kind = q.get("kind").filter(|s| !s.is_empty() && *s != "all").map(|s| s.as_str());
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(200);
+    let query = q.get("q").map(|s| s.trim()).unwrap_or("");
+    let rows = if query.is_empty() {
+        state.brain.list_memories(kind, limit)
+    } else {
+        state.brain.search_memories(query, kind, limit)
+    };
+    Json(rows)
+}
+
+#[derive(Deserialize)]
+struct BrainCreateReq {
+    #[serde(default = "default_fact")]
+    kind: String,
+    #[serde(default)]
+    subject: String,
+    content: String,
+    #[serde(default)]
+    tags: String,
+    #[serde(default = "default_imp")]
+    importance: i64,
+}
+fn default_fact() -> String { "fact".into() }
+fn default_imp() -> i64 { 6 }
+
+async fn handle_brain_create(
+    State(state): State<CompanionState>,
+    Json(body): Json<BrainCreateReq>,
+) -> impl IntoResponse {
+    if body.content.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": "Contenu vide" }))).into_response();
+    }
+    match state.brain.remember(&body.content, &body.kind, &body.subject, &body.tags, body.importance, "mox") {
+        Some(id) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": format!("Souvenir #{id} enregistré") }))).into_response(),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "message": "Erreur SQLite" }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct BrainUpdateReq {
+    kind: Option<String>,
+    subject: Option<String>,
+    content: Option<String>,
+    tags: Option<String>,
+    importance: Option<i64>,
+}
+
+async fn handle_brain_update(
+    State(state): State<CompanionState>,
+    Path(id): Path<i64>,
+    Json(body): Json<BrainUpdateReq>,
+) -> impl IntoResponse {
+    let ok = state.brain.update_memory(
+        id,
+        body.kind.as_deref(),
+        body.subject.as_deref(),
+        body.content.as_deref(),
+        body.tags.as_deref(),
+        body.importance,
+    );
+    Json(json!({ "ok": ok, "message": if ok { "Souvenir mis à jour" } else { "Introuvable" } }))
+}
+
+async fn handle_brain_delete(
+    State(state): State<CompanionState>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    let ok = state.brain.delete_memory(id);
+    Json(json!({ "ok": ok, "message": if ok { "Souvenir oublié" } else { "Introuvable" } }))
+}
+
+#[derive(Deserialize)]
+struct SyncEntry {
+    subject: String,
+    content: String,
+    #[serde(default)]
+    tags: String,
+    #[serde(default = "default_imp")]
+    importance: i64,
+}
+#[derive(Deserialize)]
+struct SyncIPhoneReq {
+    entries: Vec<SyncEntry>,
+}
+
+async fn handle_brain_sync_iphone(
+    State(state): State<CompanionState>,
+    Json(body): Json<SyncIPhoneReq>,
+) -> impl IntoResponse {
+    let (mut ins, mut upd, mut unc) = (0, 0, 0);
+    for e in body.entries {
+        if e.subject.trim().is_empty() || e.content.trim().is_empty() {
+            continue;
+        }
+        match state.brain.upsert_context_memory(&e.subject, "fact", &e.content, &e.tags, e.importance, "iphone_context") {
+            UpsertOutcome::Inserted(_) => ins += 1,
+            UpsertOutcome::Updated(_) => upd += 1,
+            UpsertOutcome::Unchanged => unc += 1,
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "inserted": ins,
+        "updated": upd,
+        "unchanged": unc,
+        "message": format!("Cerveau iPhone : {ins} ajouté(s), {upd} mis à jour, {unc} inchangé(s)")
+    }))
+}
+
+async fn handle_brain_ingest() -> impl IntoResponse {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let script = format!("{home}/.hermes/scripts/brain-ingest-all.sh");
+    if std::path::Path::new(&script).exists() {
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("/bin/bash").arg(script).output();
+        });
+    }
+    Json(json!({ "ok": true, "message": "Ingestion des conversations lancée" }))
+}
+
+#[derive(Deserialize)]
+struct ForgetTopicReq {
+    query: String,
+}
+
+async fn handle_brain_forget_topic(
+    State(state): State<CompanionState>,
+    Json(body): Json<ForgetTopicReq>,
+) -> impl IntoResponse {
+    let count = state.brain.forget_topic(&body.query);
+    Json(json!({
+        "ok": true,
+        "archivedCount": count,
+        "message": if count > 0 { format!("{count} souvenir(s) oublié(s)") } else { "Aucun souvenir correspondant".into() }
+    }))
+}
+
+async fn handle_brain_export(State(state): State<CompanionState>) -> impl IntoResponse {
+    let md = state.brain.export_markdown();
+    ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md)
+}
+
+async fn handle_crons_list(State(state): State<CompanionState>) -> impl IntoResponse {
+    Json(state.deck.list_crons())
+}
+
+#[derive(Deserialize)]
+struct CronCreateReq {
+    name: String,
+    schedule: String,
+    prompt: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+fn default_true() -> bool { true }
+
+async fn handle_crons_create(
+    State(state): State<CompanionState>,
+    Json(body): Json<CronCreateReq>,
+) -> impl IntoResponse {
+    match state.deck.create_cron(&body.name, &body.schedule, &body.prompt, body.enabled) {
+        Ok(id) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": format!("Routine créée ({id})") }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+async fn handle_crons_delete(
+    State(state): State<CompanionState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let ok = state.deck.delete_cron(&id);
+    Json(json!({ "ok": ok, "message": if ok { "Routine supprimée" } else { "Introuvable" } }))
+}
+
+async fn handle_crons_run(
+    State(state): State<CompanionState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let ok = state.deck.run_cron(&id);
+    Json(json!({ "ok": ok, "message": if ok { "Routine lancée" } else { "Binaire hermes introuvable" } }))
+}
+
+#[derive(Deserialize)]
+struct CronToggleReq {
+    enabled: bool,
+}
+
+async fn handle_crons_toggle(
+    State(state): State<CompanionState>,
+    Path(id): Path<String>,
+    Json(body): Json<CronToggleReq>,
+) -> impl IntoResponse {
+    let ok = state.deck.toggle_cron(&id, body.enabled);
+    Json(json!({ "ok": ok, "message": if body.enabled { "Routine activée" } else { "Routine en pause" } }))
+}
+
+async fn handle_notif_list(
+    State(state): State<CompanionState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let include_archived = q.get("include_archived").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(60);
+    let after_id = q.get("after_id").and_then(|s| s.parse().ok());
+    Json(state.brain.list_notifications(include_archived, limit, after_id))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotifCreateReq {
+    title: String,
+    #[serde(default)]
+    subtitle: String,
+    message: String,
+    category: Option<String>,
+    source: Option<String>,
+    session_id: Option<String>,
+    run_id: Option<String>,
+}
+
+async fn handle_notif_create(
+    State(state): State<CompanionState>,
+    Json(body): Json<NotifCreateReq>,
+) -> impl IntoResponse {
+    let Some(created) = state.brain.create_notification(
+        &body.title,
+        &body.subtitle,
+        &body.message,
+        body.category.as_deref(),
+        body.source.as_deref().unwrap_or("mac-notify"),
+        body.session_id.as_deref(),
+        body.run_id.as_deref(),
+    ) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": "Empty notification" }))).into_response();
+    };
+    let delivered = state.phone_hub.broadcast_notification(&created);
+    (StatusCode::CREATED, Json(json!({
+        "ok": true,
+        "notification": created,
+        "deliveredLive": delivered,
+    }))).into_response()
+}
+
+async fn handle_notif_read_all(State(state): State<CompanionState>) -> impl IntoResponse {
+    let count = state.brain.mark_all_notifications_read();
+    Json(json!({ "ok": true, "message": format!("{count} notification(s) lue(s)") }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotifUpdateReq {
+    status: Option<String>,
+    session_id: Option<String>,
+}
+
+async fn handle_notif_update(
+    State(state): State<CompanionState>,
+    Path(id): Path<i64>,
+    Json(body): Json<NotifUpdateReq>,
+) -> impl IntoResponse {
+    match state.brain.update_notification(id, body.status.as_deref(), body.session_id.as_deref()) {
+        Some(n) => Json(n).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "message": "Introuvable" }))).into_response(),
+    }
+}
+
+async fn handle_phone_status(State(state): State<CompanionState>) -> impl IntoResponse {
+    Json(state.phone_hub.current_status())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PhoneInvokeReq {
+    tool: String,
+    #[serde(rename = "argumentsJSON", default = "default_obj")]
+    arguments_json: String,
+}
+fn default_obj() -> String { "{}".into() }
+
+async fn handle_phone_invoke(
+    State(state): State<CompanionState>,
+    Json(body): Json<PhoneInvokeReq>,
+) -> impl IntoResponse {
+    let (policy, level) = state.brain.evaluate_sentinel(&body.tool);
+    if policy == "deny" {
+        state.brain.record_sentinel_audit(&body.tool, &level, "denied", "Bloqué par règle Sentinel", "iphone-bridge");
+        return Json(json!({
+            "ok": false,
+            "resultJSON": "{}",
+            "error": format!("Bloqué par la politique Sentinel ({}).", body.tool),
+        }));
+    }
+    let resp = state.phone_hub.invoke(&body.tool, &body.arguments_json, 25).await;
+    let summary = if resp.ok {
+        resp.result_json.chars().take(120).collect::<String>()
+    } else {
+        resp.error.clone().unwrap_or_else(|| "Erreur".into())
+    };
+    state.brain.record_sentinel_audit(
+        &body.tool,
+        &level,
+        if resp.ok { "allowed" } else { "error" },
+        &summary,
+        "iphone-bridge",
+    );
+    Json(serde_json::to_value(resp).unwrap_or(json!({"ok": false})))
+}
+
+async fn handle_sentinel_rules(State(state): State<CompanionState>) -> impl IntoResponse {
+    Json(state.brain.list_sentinel_rules())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SentinelUpsertReq {
+    tool_pattern: String,
+    access_level: String,
+    policy: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn handle_sentinel_upsert(
+    State(state): State<CompanionState>,
+    Json(body): Json<SentinelUpsertReq>,
+) -> impl IntoResponse {
+    match state.brain.upsert_sentinel_rule(&body.tool_pattern, &body.access_level, &body.policy, &body.note) {
+        Some(r) => Json(r).into_response(),
+        None => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false }))).into_response(),
+    }
+}
+
+async fn handle_sentinel_delete(
+    State(state): State<CompanionState>,
+    Path(pattern): Path<String>,
+) -> impl IntoResponse {
+    let ok = state.brain.delete_sentinel_rule(&pattern);
+    Json(json!({ "ok": ok, "message": if ok { "Règle supprimée" } else { "Introuvable" } }))
+}
+
+async fn handle_sentinel_audit(
+    State(state): State<CompanionState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(80);
+    Json(state.brain.list_sentinel_audit(limit))
+}
+
+async fn handle_artifacts_list() -> impl IntoResponse {
+    Json(list_artifacts())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactUploadReq {
+    filename: String,
+    base64_data: String,
+}
+
+async fn handle_artifacts_upload(Json(body): Json<ArtifactUploadReq>) -> impl IntoResponse {
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(body.base64_data.trim()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": "Invalid base64" }))).into_response();
+    };
+    if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": "Invalid size" }))).into_response();
+    }
+    match save_artifact(&body.filename, &bytes) {
+        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "message": e }))).into_response(),
+    }
+}
+
+async fn handle_artifacts_file(Path(name): Path<String>) -> impl IntoResponse {
+    match read_artifact(&name) {
+        Some((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        None => (StatusCode::NOT_FOUND, "Not found").into_response(),
+    }
+}
+
+async fn handle_browser_status(State(state): State<CompanionState>) -> impl IntoResponse {
+    Json(state.browser.status())
+}
+
+async fn handle_browser_screenshot(State(state): State<CompanionState>) -> impl IntoResponse {
+    match state.browser.screenshot() {
+        Some(png) => ([(header::CONTENT_TYPE, "image/png")], png).into_response(),
+        None => (StatusCode::NOT_FOUND, "No screenshot").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct BrowserNavReq {
+    url: String,
+}
+
+async fn handle_browser_navigate(
+    State(state): State<CompanionState>,
+    Json(body): Json<BrowserNavReq>,
+) -> impl IntoResponse {
+    let st = state.browser.navigate(&body.url, true).await;
+    state.brain.record_sentinel_audit("live_browser_navigate", "read", "allowed", &st.url.chars().take(120).collect::<String>(), "live-browser");
+    Json(st)
+}
+
+#[derive(Deserialize)]
+struct BrowserActionReq {
+    action: String,
+}
+
+async fn handle_browser_action(
+    State(state): State<CompanionState>,
+    Json(body): Json<BrowserActionReq>,
+) -> impl IntoResponse {
+    Json(state.browser.perform(&body.action).await)
+}
+
+#[derive(Deserialize)]
+struct VoiceTTSReq {
+    text: String,
+    voice: Option<String>,
+    engine: Option<String>,
+    speed: Option<f64>,
+}
+
+async fn handle_voice_tts(Json(body): Json<VoiceTTSReq>) -> impl IntoResponse {
+    if body.text.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "Empty text").into_response();
+    }
+    match synthesize_speech_local(&body.text, body.voice.as_deref(), body.engine.as_deref(), body.speed).await {
+        Some((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, "TTS failed").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceChatReq {
+    text: String,
+    #[serde(default)]
+    history: Vec<Value>,
+}
+
+async fn handle_voice_chat(
+    State(state): State<CompanionState>,
+    Json(body): Json<VoiceChatReq>,
+) -> impl IntoResponse {
+    let mut messages = vec![json!({
+        "role": "system",
+        "content": "Tu es MOX, un assistant vocal local francophone. Réponds de façon très concise, naturelle et parlable (2 phrases max), sans markdown ni listes."
+    })];
+    for turn in body.history.into_iter().rev().take(8).rev() {
+        messages.push(turn);
+    }
+    messages.push(json!({ "role": "user", "content": body.text }));
+
+    let req_body = json!({
+        "model": "muse-glimmer-1.5-30b-abliterated-int4",
+        "messages": messages,
+        "stream": true,
+        "max_tokens": 220,
+        "temperature": 0.4,
+        "reasoning_effort": "none",
+        "enable_thinking": false,
+    });
+
+    let Ok(resp) = state
+        .http
+        .post("http://127.0.0.1:8000/v1/chat/completions")
+        .json(&req_body)
+        .send()
+        .await
+    else {
+        return (StatusCode::BAD_GATEWAY, "data: {\"error\":\"Splash injoignable\"}\n\n").into_response();
+    };
+
+    let upstream = resp.bytes_stream();
+    let stream = futures_util::stream::unfold((upstream, Vec::<u8>::new()), |(mut up, mut buf)| async move {
+        loop {
+            if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                if let Some(data_str) = line.strip_prefix("data:") {
+                    let trimmed = data_str.trim();
+                    if trimmed == "[DONE]" {
+                        return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from("data: {\"done\":true}\n\n")), (up, buf)));
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        if let Some(delta) = val
+                            .get("choices")
+                            .and_then(|c| c.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|ch| ch.get("delta"))
+                            .and_then(|d| d.get("content"))
+                            .and_then(|s| s.as_str())
+                        {
+                            if !delta.is_empty() {
+                                let out = format!("data: {}\n\n", json!({ "delta": delta }));
+                                return Some((Ok(axum::body::Bytes::from(out)), (up, buf)));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            match up.next().await {
+                Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
+                _ => return None,
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
+        .unwrap()
+        .into_response()
+}
+
+async fn handle_coaching_summary(State(state): State<CompanionState>) -> impl IntoResponse {
+    Json(state.brain.build_coaching_summary())
+}
+
+async fn handle_media_status(State(state): State<CompanionState>) -> impl IntoResponse {
+    Json(state.ultra_media.detect_status())
+}
+
+async fn handle_media_restore_llm(State(state): State<CompanionState>) -> impl IntoResponse {
+    let (ok, msg) = state.ultra_media.restore_now(&state.deck).await;
+    Json(json!({ "ok": ok, "message": msg }))
+}
+
+async fn handle_media_generate(
+    State(state): State<CompanionState>,
+    Json(body): Json<MediaGenerateRequest>,
+) -> impl IntoResponse {
+    let resp = if body.tier == "ultra" {
+        state.ultra_media.run_ultra(&body, Arc::clone(&state.deck)).await
+    } else {
+        state.ultra_media.generate_fast(&body).await
+    };
+    let status = if resp.ok { StatusCode::CREATED } else { StatusCode::INTERNAL_SERVER_ERROR };
+    (status, Json(resp))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthSyncReq {
+    #[serde(rename = "dateISO")]
+    date_iso: Option<String>,
+    steps: Option<i64>,
+    active_energy_kcal: Option<f64>,
+    sleep_hours: Option<f64>,
+    heart_rate_avg: Option<f64>,
+    note: Option<String>,
+}
+
+async fn handle_health_sync(
+    State(state): State<CompanionState>,
+    Json(body): Json<HealthSyncReq>,
+) -> impl IntoResponse {
+    let date = body
+        .date_iso
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+    let mut parts = Vec::new();
+    if let Some(s) = body.steps { parts.push(format!("Pas : {s}")); }
+    if let Some(k) = body.active_energy_kcal { parts.push(format!("Calories actives : {k:.0} kcal")); }
+    if let Some(sl) = body.sleep_hours { parts.push(format!("Sommeil : {sl:.1} h")); }
+    if let Some(hr) = body.heart_rate_avg { parts.push(format!("FC moyenne : {hr:.0} bpm")); }
+    if let Some(n) = body.note { if !n.trim().is_empty() { parts.push(n); } }
+    if parts.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": "Empty health payload" }))).into_response();
+    }
+    let summary = parts.join(" · ");
+    match state.brain.upsert_context_memory(&format!("Santé iPhone {date}"), "fact", &summary, "iphone,healthkit", 5, "iphone_health") {
+        UpsertOutcome::Inserted(id) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": format!("Santé synchronisée (#{id})") }))).into_response(),
+        UpsertOutcome::Updated(id) => Json(json!({ "ok": true, "message": format!("Santé mise à jour (#{id})") })).into_response(),
+        UpsertOutcome::Unchanged => Json(json!({ "ok": true, "message": "Santé inchangée" })).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ShareReq {
+    title: Option<String>,
+    text: Option<String>,
+    url: Option<String>,
+}
+
+async fn handle_share(
+    State(state): State<CompanionState>,
+    Json(body): Json<ShareReq>,
+) -> impl IntoResponse {
+    let parts: Vec<String> = [body.title.clone(), body.text, body.url]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let combined = parts.join("\n");
+    if combined.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": "Empty share payload" }))).into_response();
+    }
+    let subj = body.title.filter(|s| !s.is_empty()).unwrap_or_else(|| "Partage iPhone".into());
+    match state.brain.remember(&combined, "fact", &subj, "iphone,share", 6, "iphone_share") {
+        Some(id) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": format!("Partagé (#{id})") }))).into_response(),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false }))).into_response(),
+    }
+}
+
+// MARK: Zero-Buffering Hermes Agent Proxy (/api/hermes/* -> 127.0.0.1:8642/*)
+
+async fn handle_hermes_proxy(
+    State(state): State<CompanionState>,
+    Path(rest): Path<String>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    let port = state.auth.read_hermes_api_port();
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    let target_url = format!("http://127.0.0.1:{port}/{rest}{query}");
+    let method = req.method().clone();
+
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large").into_response(),
+    };
+
+    let mut proxy_req = state.http.request(method, &target_url);
+    if let Some(key) = state.auth.read_hermes_api_key() {
+        proxy_req = proxy_req.bearer_auth(key);
+    }
+    if let Some(ct) = headers.get(header::CONTENT_TYPE) {
+        proxy_req = proxy_req.header(header::CONTENT_TYPE, ct);
+    }
+    if let Some(acc) = headers.get(header::ACCEPT) {
+        proxy_req = proxy_req.header(header::ACCEPT, acc);
+    }
+    if !body_bytes.is_empty() {
+        proxy_req = proxy_req.body(body_bytes);
+    }
+
+    let upstream = match proxy_req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "message": format!("Hermes gateway unreachable: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let status = upstream.status();
+    let ct = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned();
+    let mut builder = Response::builder().status(status);
+    if let Some(ct_val) = ct {
+        let is_sse = ct_val.to_str().unwrap_or("").contains("event-stream");
+        builder = builder.header(header::CONTENT_TYPE, ct_val);
+        if is_sse {
+            builder = builder.header(header::CACHE_CONTROL, "no-cache");
+        }
+    }
+    let stream = upstream.bytes_stream();
+    builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "Proxy error").into_response()
+    })
+}
