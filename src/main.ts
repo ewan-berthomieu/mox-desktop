@@ -64,12 +64,6 @@ import {
   type PanelsState,
 } from "./views/panels";
 
-if (new URLSearchParams(window.location.search).get("view") === "deck") {
-  initDeckPopover();
-} else {
-  void startMainApp();
-}
-
 type ViewName =
   | "chat"
   | "inbox"
@@ -1973,4 +1967,26 @@ function startMainApp() {
   }
 
   void boot();
+}
+
+function showFatalError(err: unknown) {
+  const app = document.getElementById("app");
+  if (!app || app.children.length > 0) return;
+  const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  app.innerHTML = `<div style="padding:28px;color:#eceef4;font-family:-apple-system,system-ui,sans-serif;background:#0b0c0f;min-height:100vh">
+    <strong style="font-size:15px">Erreur au démarrage de MOX</strong>
+    <pre style="margin-top:12px;padding:12px;border-radius:8px;background:#12141a;border:1px solid rgba(255,255,255,0.12);white-space:pre-wrap;font-size:12px;color:#f87171">${escapeHtml(msg)}</pre>
+  </div>`;
+}
+
+window.addEventListener("error", (ev) => showFatalError(ev.error ?? ev.message));
+
+try {
+  if (new URLSearchParams(window.location.search).get("view") === "deck") {
+    initDeckPopover();
+  } else {
+    void startMainApp();
+  }
+} catch (err) {
+  showFatalError(err);
 }
