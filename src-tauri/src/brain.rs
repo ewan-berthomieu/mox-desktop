@@ -972,7 +972,7 @@ mod tests {
     fn test_brain_filter_by_kind_and_search() {
         let tmp = std::env::temp_dir().join(format!("mox_kinds_{}.db", crate::auth::random_hex(6)));
         let db = BrainDatabase::new(tmp.clone());
-        db.remember("Proxmox PVE host runs on 10.0.0.10", "infra", "Proxmox", "homelab,pve", 8, "test").unwrap();
+        db.remember("Proxmox PVE host runs on 192.0.2.10", "infra", "Proxmox", "homelab,pve", 8, "test").unwrap();
         db.remember("TrueNAS backup pool uses ZFS mirror", "infra", "TrueNAS", "homelab,zfs", 7, "test").unwrap();
         db.remember("Always run cargo test before building bundle", "procedure", "Build check", "rust,mox", 9, "test").unwrap();
         db.remember("User prefers dark charcoal theme", "preference", "UI theme", "ui", 6, "test").unwrap();
