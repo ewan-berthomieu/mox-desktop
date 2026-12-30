@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { t } from "./i18n";
 
 export interface DeckSnapshot {
   timestamp?: string;
@@ -207,10 +208,31 @@ export interface CronJobDTO {
   id: string;
   name: string;
   schedule: string;
+  description: string;
+  prompt: string;
+  script: string;
   enabled: boolean;
   state: string;
   lastStatus: string;
   lastRun: string;
+}
+
+export interface CronCreatePayload {
+  name: string;
+  schedule: string;
+  description?: string;
+  prompt?: string;
+  script?: string;
+  enabled?: boolean;
+}
+
+export interface CronUpdatePayload {
+  name?: string;
+  schedule?: string;
+  description?: string;
+  prompt?: string;
+  script?: string;
+  enabled?: boolean;
 }
 
 export interface SentinelRuleDTO {
@@ -403,10 +425,10 @@ export async function createSession(
   );
   const row = obj?.session ?? obj;
   const id = String(row?.id ?? row?.session_id ?? "");
-  if (!id) throw new Error("Identifiant de session manquant");
+  if (!id) throw new Error(t("err_missing_session_id"));
   return {
     id,
-    title: String(row?.title ?? title ?? "Nouvelle session"),
+    title: String(row?.title ?? title ?? t("new_session_default")),
     source: String(row?.source ?? "api_server"),
     profile,
     model: String(row?.model ?? ""),
@@ -483,6 +505,49 @@ export async function listProjectFiles(projectId: string): Promise<ProjectFileEn
     `/api/projects/${encodeURIComponent(projectId)}/files`
   );
   return res.files ?? [];
+}
+
+export async function createCron(
+  payload: CronCreatePayload
+): Promise<{ ok: boolean; id?: string; message?: string }>;
+export async function createCron(
+  name: string,
+  schedule: string,
+  prompt?: string,
+  enabled?: boolean
+): Promise<{ ok: boolean; id?: string; message?: string }>;
+export async function createCron(
+  nameOrPayload: string | CronCreatePayload,
+  schedule?: string,
+  prompt?: string,
+  enabled = true
+): Promise<{ ok: boolean; id?: string; message?: string }> {
+  const body: CronCreatePayload =
+    typeof nameOrPayload === "string"
+      ? {
+          name: nameOrPayload,
+          schedule: schedule ?? "",
+          description: "",
+          prompt: prompt ?? "",
+          script: "",
+          enabled,
+        }
+      : {
+          name: nameOrPayload.name,
+          schedule: nameOrPayload.schedule,
+          description: nameOrPayload.description ?? "",
+          prompt: nameOrPayload.prompt ?? "",
+          script: nameOrPayload.script ?? "",
+          enabled: nameOrPayload.enabled ?? true,
+        };
+  return await apiRequest("POST", "/api/crons", body);
+}
+
+export async function updateCron(
+  id: string,
+  payload: CronUpdatePayload
+): Promise<{ ok: boolean; job?: CronJobDTO; message?: string }> {
+  return await apiRequest("PATCH", `/api/crons/${encodeURIComponent(id)}`, payload);
 }
 
 export async function deleteSession(sessionId: string, profile = "default"): Promise<void> {

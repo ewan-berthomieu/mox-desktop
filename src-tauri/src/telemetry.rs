@@ -232,6 +232,12 @@ pub struct CronJobDTO {
     pub id: String,
     pub name: String,
     pub schedule: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub script: String,
     pub enabled: bool,
     pub state: String,
     pub last_status: String,
@@ -374,6 +380,7 @@ pub struct DeckController {
     hermes_home: PathBuf,
     runtime: Mutex<PolicyRuntimeState>,
     splash_label: Mutex<String>,
+    jobs_mutex: Mutex<()>,
 }
 
 impl DeckController {
@@ -391,6 +398,7 @@ impl DeckController {
                 last_inference_activity: None,
             }),
             splash_label: Mutex::new(String::new()),
+            jobs_mutex: Mutex::new(()),
         };
         let cfg = ctrl.load_config();
         let label = if !cfg.splash_launch_agent.trim().is_empty() {
@@ -878,6 +886,142 @@ impl DeckController {
         self.hermes_home.join("cron/jobs.json")
     }
 
+    fn jobs_lock_path(&self) -> PathBuf {
+        self.hermes_home.join("cron/.jobs.lock")
+    }
+
+    fn with_jobs_lock<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce() -> T,
+    {
+        use std::os::unix::io::AsRawFd;
+        let _in_proc = self.jobs_mutex.lock().unwrap();
+        let lock_path = self.jobs_lock_path();
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("Failed to open jobs lock: {e}"))?;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "Failed to acquire jobs lock: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let res = f();
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
+        Ok(res)
+    }
+
+    fn write_jobs_atomic(&self, val: &Value) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.jobs_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let out = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
+        let tmp = path.with_file_name(format!(
+            "jobs.json.tmp.{}.{}",
+            std::process::id(),
+            crate::auth::random_hex(4)
+        ));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| e.to_string())?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+            f.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+            let _ = f.sync_all();
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        Ok(())
+    }
+
+    fn map_cron_job(j: &Value) -> Option<CronJobDTO> {
+        let id = j.get("id").and_then(|v| v.as_str())?.to_string();
+        let name = j
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&id)
+            .to_string();
+        let sched = j
+            .get("schedule_display")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                j.get("schedule")
+                    .and_then(|s| s.get("display"))
+                    .and_then(|v| v.as_str())
+            })
+            .or_else(|| {
+                j.get("schedule")
+                    .and_then(|s| s.get("expr"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("")
+            .to_string();
+        let description = j
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prompt = j
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let script = j
+            .get("script")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let enabled = j.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let streak = j.get("failure_streak").and_then(|v| v.as_i64()).unwrap_or(0);
+        let state = if streak > 0 {
+            "error"
+        } else if enabled {
+            "active"
+        } else {
+            "paused"
+        }
+        .to_string();
+        let last_status = j
+            .get("last_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let last_run = j
+            .get("last_run_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Some(CronJobDTO {
+            id,
+            name,
+            schedule: sched,
+            description,
+            prompt,
+            script,
+            enabled,
+            state,
+            last_status,
+            last_run,
+        })
+    }
+
     pub fn list_crons(&self) -> Vec<CronJobDTO> {
         let Ok(raw) = std::fs::read_to_string(self.jobs_path()) else {
             return Vec::new();
@@ -892,136 +1036,266 @@ impl DeckController {
         let Some(jobs) = arr else {
             return Vec::new();
         };
-        jobs.iter()
-            .filter_map(|j| {
-                let id = j.get("id").and_then(|v| v.as_str())?.to_string();
-                let name = j
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&id)
-                    .to_string();
-                let sched = j
-                    .get("schedule_display")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| j.get("schedule").and_then(|s| s.get("display")).and_then(|v| v.as_str()))
-                    .or_else(|| j.get("schedule").and_then(|s| s.get("expr")).and_then(|v| v.as_str()))
-                    .unwrap_or("")
-                    .to_string();
-                let enabled = j.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                let streak = j.get("failure_streak").and_then(|v| v.as_i64()).unwrap_or(0);
-                let state = if streak > 0 {
-                    "error"
-                } else if enabled {
-                    "active"
-                } else {
-                    "paused"
-                }
-                .to_string();
-                let last_status = j
-                    .get("last_status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let last_run = j
-                    .get("last_run_at")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                Some(CronJobDTO {
-                    id,
-                    name,
-                    schedule: sched,
-                    enabled,
-                    state,
-                    last_status,
-                    last_run,
-                })
-            })
-            .collect()
+        jobs.iter().filter_map(Self::map_cron_job).collect()
     }
 
     pub fn toggle_cron(&self, id: &str, enabled: bool) -> bool {
-        let path = self.jobs_path();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return false;
-        };
-        let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
-            return false;
-        };
-        let mut changed = false;
-        let arr_opt = if val.get("jobs").is_some() {
-            val.get_mut("jobs").and_then(|v| v.as_array_mut())
-        } else {
-            val.as_array_mut()
-        };
-        if let Some(arr) = arr_opt {
-            for j in arr.iter_mut() {
-                if j.get("id").and_then(|v| v.as_str()) == Some(id) {
-                    j["enabled"] = json!(enabled);
-                    changed = true;
+        self.with_jobs_lock(|| {
+            let path = self.jobs_path();
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                return false;
+            };
+            let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+                return false;
+            };
+            let mut changed = false;
+            {
+                let arr_opt = if val.get("jobs").is_some() {
+                    val.get_mut("jobs").and_then(|v| v.as_array_mut())
+                } else {
+                    val.as_array_mut()
+                };
+                if let Some(arr) = arr_opt {
+                    for j in arr.iter_mut() {
+                        if j.get("id").and_then(|v| v.as_str()) == Some(id) {
+                            j["enabled"] = json!(enabled);
+                            if enabled {
+                                j["state"] = json!("scheduled");
+                                if j.get("paused_at").is_some() {
+                                    j["paused_at"] = Value::Null;
+                                }
+                            } else {
+                                j["state"] = json!("paused");
+                                j["paused_at"] = json!(Utc::now().to_rfc3339());
+                            }
+                            changed = true;
+                        }
+                    }
                 }
             }
-        }
-        if changed {
-            if let Ok(out) = serde_json::to_string_pretty(&val) {
-                let _ = std::fs::write(&path, out);
+            if changed {
+                if val.is_object() {
+                    val["updated_at"] = json!(Utc::now().to_rfc3339());
+                }
+                return self.write_jobs_atomic(&val).is_ok();
             }
-        }
-        changed
+            false
+        })
+        .unwrap_or(false)
     }
 
-    pub fn create_cron(&self, name: &str, schedule: &str, prompt: &str, enabled: bool) -> Result<String, String> {
-        let path = self.jobs_path();
-        let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| "{\"jobs\":[]}".into());
-        let mut val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-        let job = json!({
-            "id": id,
-            "name": name.trim(),
-            "schedule": { "kind": "cron", "expr": schedule.trim(), "display": schedule.trim() },
-            "schedule_display": schedule.trim(),
-            "prompt": prompt.trim(),
-            "enabled": enabled,
-            "deliver": "local",
-            "state": "scheduled",
-            "failure_streak": 0,
-            "created_at": Utc::now().to_rfc3339(),
-        });
-        if let Some(arr) = val.get_mut("jobs").and_then(|v| v.as_array_mut()) {
-            arr.push(job);
-        } else if let Some(arr) = val.as_array_mut() {
-            arr.push(job);
+    pub fn create_cron(
+        &self,
+        name: &str,
+        schedule: &str,
+        description: &str,
+        prompt: &str,
+        script: &str,
+        enabled: bool,
+    ) -> Result<String, String> {
+        let name_t = name.trim();
+        let sched_t = schedule.trim();
+        let desc_t = description.trim();
+        let prompt_t = prompt.trim();
+        let script_t = script.trim();
+
+        if name_t.is_empty() {
+            return Err("Nom de routine requis.".into());
         }
-        let out = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
-        std::fs::write(&path, out).map_err(|e| e.to_string())?;
-        Ok(id)
+        if sched_t.is_empty() {
+            return Err("Planification requise.".into());
+        }
+        if prompt_t.is_empty() && script_t.is_empty() {
+            return Err("Prompt ou script requis.".into());
+        }
+
+        self.with_jobs_lock(|| {
+            let path = self.jobs_path();
+            let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| "{\"jobs\":[]}".into());
+            let mut val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+            let sched_obj = parse_cron_schedule(sched_t);
+            let sched_disp = sched_obj
+                .get("display")
+                .and_then(|v| v.as_str())
+                .unwrap_or(sched_t)
+                .to_string();
+            let no_agent = !script_t.is_empty() && prompt_t.is_empty();
+            let mut job = json!({
+                "id": id,
+                "name": name_t,
+                "schedule": sched_obj,
+                "schedule_display": sched_disp,
+                "description": desc_t,
+                "prompt": prompt_t,
+                "enabled": enabled,
+                "deliver": "local",
+                "state": if enabled { "scheduled" } else { "paused" },
+                "failure_streak": 0,
+                "created_at": Utc::now().to_rfc3339(),
+            });
+            if !script_t.is_empty() {
+                job["script"] = json!(script_t);
+                job["no_agent"] = json!(no_agent);
+            }
+            if let Some(arr) = val.get_mut("jobs").and_then(|v| v.as_array_mut()) {
+                arr.push(job);
+            } else if let Some(arr) = val.as_array_mut() {
+                arr.push(job);
+            } else {
+                return Err("Format jobs.json invalide".into());
+            }
+            if val.is_object() {
+                val["updated_at"] = json!(Utc::now().to_rfc3339());
+            }
+            self.write_jobs_atomic(&val)?;
+            Ok(id)
+        })?
+    }
+
+    pub fn update_cron(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        schedule: Option<&str>,
+        description: Option<&str>,
+        prompt: Option<&str>,
+        script: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<CronJobDTO, String> {
+        self.with_jobs_lock(|| {
+            let path = self.jobs_path();
+            let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let mut val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let mut updated_dto: Option<CronJobDTO> = None;
+            {
+                let arr_opt = if val.get("jobs").is_some() {
+                    val.get_mut("jobs").and_then(|v| v.as_array_mut())
+                } else {
+                    val.as_array_mut()
+                };
+                let Some(arr) = arr_opt else {
+                    return Err("Format jobs.json invalide".into());
+                };
+                for j in arr.iter_mut() {
+                    if j.get("id").and_then(|v| v.as_str()) != Some(id) {
+                        continue;
+                    }
+                    if let Some(n) = name {
+                        let t = n.trim();
+                        if t.is_empty() {
+                            return Err("Nom de routine requis.".into());
+                        }
+                        j["name"] = json!(t);
+                    }
+                    if let Some(s) = schedule {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            return Err("Planification requise.".into());
+                        }
+                        let current_disp = j
+                            .get("schedule_display")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                j.get("schedule")
+                                    .and_then(|sc| sc.get("display"))
+                                    .and_then(|v| v.as_str())
+                            })
+                            .or_else(|| {
+                                j.get("schedule")
+                                    .and_then(|sc| sc.get("expr"))
+                                    .and_then(|v| v.as_str())
+                            })
+                            .unwrap_or("");
+                        if t != current_disp {
+                            let parsed = parse_cron_schedule(t);
+                            let disp = parsed
+                                .get("display")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(t)
+                                .to_string();
+                            j["schedule"] = parsed;
+                            j["schedule_display"] = json!(disp);
+                        }
+                    }
+                    if let Some(d) = description {
+                        j["description"] = json!(d.trim());
+                    }
+                    if let Some(p) = prompt {
+                        j["prompt"] = json!(p.trim());
+                    }
+                    if let Some(sc) = script {
+                        let sc_t = sc.trim();
+                        let cur_sc = j.get("script").and_then(|v| v.as_str()).unwrap_or("");
+                        if sc_t != cur_sc {
+                            if sc_t.is_empty() {
+                                j["script"] = Value::Null;
+                            } else {
+                                j["script"] = json!(sc_t);
+                            }
+                        }
+                    }
+                    if let Some(en) = enabled {
+                        let cur_en = j.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                        if en != cur_en {
+                            j["enabled"] = json!(en);
+                            if en {
+                                j["state"] = json!("scheduled");
+                                if j.get("paused_at").is_some() {
+                                    j["paused_at"] = Value::Null;
+                                }
+                            } else {
+                                j["state"] = json!("paused");
+                                j["paused_at"] = json!(Utc::now().to_rfc3339());
+                            }
+                        }
+                    }
+                    updated_dto = Self::map_cron_job(j);
+                    break;
+                }
+            }
+            let Some(dto) = updated_dto else {
+                return Err("Routine introuvable.".into());
+            };
+            if val.is_object() {
+                val["updated_at"] = json!(Utc::now().to_rfc3339());
+            }
+            self.write_jobs_atomic(&val)?;
+            Ok(dto)
+        })?
     }
 
     pub fn delete_cron(&self, id: &str) -> bool {
-        let path = self.jobs_path();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return false;
-        };
-        let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
-            return false;
-        };
-        let mut removed = false;
-        let arr_opt = if val.get("jobs").is_some() {
-            val.get_mut("jobs").and_then(|v| v.as_array_mut())
-        } else {
-            val.as_array_mut()
-        };
-        if let Some(arr) = arr_opt {
-            let before = arr.len();
-            arr.retain(|j| j.get("id").and_then(|v| v.as_str()) != Some(id));
-            removed = arr.len() != before;
-        }
-        if removed {
-            if let Ok(out) = serde_json::to_string_pretty(&val) {
-                let _ = std::fs::write(&path, out);
+        self.with_jobs_lock(|| {
+            let path = self.jobs_path();
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                return false;
+            };
+            let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+                return false;
+            };
+            let mut removed = false;
+            {
+                let arr_opt = if val.get("jobs").is_some() {
+                    val.get_mut("jobs").and_then(|v| v.as_array_mut())
+                } else {
+                    val.as_array_mut()
+                };
+                if let Some(arr) = arr_opt {
+                    let before = arr.len();
+                    arr.retain(|j| j.get("id").and_then(|v| v.as_str()) != Some(id));
+                    removed = arr.len() != before;
+                }
             }
-        }
-        removed
+            if removed {
+                if val.is_object() {
+                    val["updated_at"] = json!(Utc::now().to_rfc3339());
+                }
+                return self.write_jobs_atomic(&val).is_ok();
+            }
+            false
+        })
+        .unwrap_or(false)
     }
 
     pub fn run_cron(&self, id: &str) -> bool {
@@ -1037,6 +1311,45 @@ impl DeckController {
         });
         true
     }
+}
+
+pub fn parse_cron_schedule(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("every") {
+        if rest.starts_with(char::is_whitespace) {
+            let unit_str = rest.trim();
+            if let Some(num_str) = unit_str.strip_suffix('m') {
+                if let Ok(mins) = num_str.trim().parse::<i64>() {
+                    if mins > 0 {
+                        let display = format!("every {mins}m");
+                        return json!({
+                            "kind": "interval",
+                            "minutes": mins,
+                            "display": display,
+                        });
+                    }
+                }
+            } else if let Some(num_str) = unit_str.strip_suffix('h') {
+                if let Ok(hours) = num_str.trim().parse::<i64>() {
+                    if hours > 0 {
+                        let mins = hours.saturating_mul(60);
+                        let display = format!("every {hours}h");
+                        return json!({
+                            "kind": "interval",
+                            "minutes": mins,
+                            "display": display,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    json!({
+        "kind": "cron",
+        "expr": trimmed,
+        "display": trimmed,
+    })
 }
 
 fn check_imessage_ok(crons: &[CronJobDTO]) -> bool {
@@ -1438,5 +1751,225 @@ splash_gpu_share_percent 85
         let d4 = evaluate_power_policy(&pol, &p, BatteryBand::Mid, true, true, false, false);
         assert_eq!(d4.band, BatteryBand::Mid);
         assert_eq!(d4.gpu_share, 70); // 55 + 15 interactive boost
+    }
+
+    #[test]
+    fn test_cron_crud_description_and_field_preservation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp_home = std::env::temp_dir().join(format!("mox_cron_test_{}", crate::auth::random_hex(6)));
+        let cron_dir = tmp_home.join("cron");
+        std::fs::create_dir_all(&cron_dir).unwrap();
+        let jobs_file = cron_dir.join("jobs.json");
+
+        // Seed jobs.json with an existing job carrying advanced third-party fields
+        let seed = json!({
+            "jobs": [
+                {
+                    "id": "existing001",
+                    "name": "smart-homelab-watchdog",
+                    "schedule": { "kind": "interval", "minutes": 15, "display": "every 15m" },
+                    "schedule_display": "every 15m",
+                    "prompt": "Check homelab",
+                    "script": "watchdog.sh",
+                    "no_agent": true,
+                    "monitor_script": "mon-homelab.sh",
+                    "skills": ["homelab-autopilot"],
+                    "last_run_at": "2026-12-29T12:15:44+01:00",
+                    "next_run_at": "2026-12-29T12:30:44+01:00",
+                    "enabled": true,
+                    "state": "scheduled",
+                    "failure_streak": 0
+                }
+            ],
+            "updated_at": "2026-12-29T12:15:44+01:00"
+        });
+        std::fs::write(&jobs_file, serde_json::to_string_pretty(&seed).unwrap()).unwrap();
+
+        // Check parse_cron_schedule for interval and cron
+        let s_min = parse_cron_schedule("every 15m");
+        assert_eq!(s_min["kind"], "interval");
+        assert_eq!(s_min["minutes"], 15);
+        assert_eq!(s_min["display"], "every 15m");
+
+        let s_hr = parse_cron_schedule("EVERY 2H");
+        assert_eq!(s_hr["kind"], "interval");
+        assert_eq!(s_hr["minutes"], 120);
+        assert_eq!(s_hr["display"], "every 2h");
+
+        let s_cron = parse_cron_schedule("30 8 * * *");
+        assert_eq!(s_cron["kind"], "cron");
+        assert_eq!(s_cron["expr"], "30 8 * * *");
+
+        let ctrl = DeckController::new(tmp_home.clone());
+
+        // Create interval + script job (no prompt) -> no_agent: true
+        let id_script = ctrl
+            .create_cron(
+                "sync-job",
+                "every 30m",
+                "Synchronise les données",
+                "",
+                "sync.sh",
+                true,
+            )
+            .unwrap();
+
+        // Create standard cron + prompt job
+        let id_cron = ctrl
+            .create_cron(
+                "daily-check",
+                "15 9 * * *",
+                "Vérification matinale",
+                "Fais un check rapide.",
+                "",
+                false,
+            )
+            .unwrap();
+
+        // Lock file created and jobs.json has mode 0600
+        assert!(cron_dir.join(".jobs.lock").exists());
+        let mode = std::fs::metadata(&jobs_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let list = ctrl.list_crons();
+        assert_eq!(list.len(), 3);
+        let c_script = list.iter().find(|j| j.id == id_script).unwrap();
+        assert_eq!(c_script.schedule, "every 30m");
+        assert_eq!(c_script.description, "Synchronise les données");
+        assert_eq!(c_script.script, "sync.sh");
+        assert!(c_script.enabled);
+
+        let c_cron = list.iter().find(|j| j.id == id_cron).unwrap();
+        assert_eq!(c_cron.schedule, "15 9 * * *");
+        assert_eq!(c_cron.prompt, "Fais un check rapide.");
+        assert!(!c_cron.enabled);
+
+        // Partial update of existing001: same schedule display "every 15m", new description, no script/prompt passed
+        let updated = ctrl
+            .update_cron(
+                "existing001",
+                None,
+                Some("every 15m"),
+                Some("Surveille le homelab et redémarre les conteneurs."),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.description, "Surveille le homelab et redémarre les conteneurs.");
+        assert_eq!(updated.schedule, "every 15m");
+        assert_eq!(updated.script, "watchdog.sh");
+
+        // Verify raw JSON kept all third-party fields & did not rewrite schedule object
+        let raw_after: Value = serde_json::from_str(&std::fs::read_to_string(&jobs_file).unwrap()).unwrap();
+        let ex_raw = raw_after["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == "existing001")
+            .unwrap();
+        assert_eq!(ex_raw["no_agent"], true);
+        assert_eq!(ex_raw["script"], "watchdog.sh");
+        assert_eq!(ex_raw["monitor_script"], "mon-homelab.sh");
+        assert_eq!(ex_raw["skills"], json!(["homelab-autopilot"]));
+        assert_eq!(ex_raw["last_run_at"], "2026-12-29T12:15:44+01:00");
+        assert_eq!(ex_raw["next_run_at"], "2026-12-29T12:30:44+01:00");
+        assert_eq!(ex_raw["schedule"], json!({ "kind": "interval", "minutes": 15, "display": "every 15m" }));
+
+        let s_raw = raw_after["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == id_script)
+            .unwrap();
+        assert_eq!(s_raw["no_agent"], true);
+        assert_eq!(s_raw["schedule"]["kind"], "interval");
+        assert_eq!(s_raw["schedule"]["minutes"], 30);
+
+        // Toggle & delete
+        assert!(ctrl.toggle_cron(&id_cron, true));
+        assert!(ctrl.list_crons().iter().find(|j| j.id == id_cron).unwrap().enabled);
+        assert!(ctrl.delete_cron(&id_cron));
+        assert_eq!(ctrl.list_crons().len(), 2);
+
+        let _ = std::fs::remove_dir_all(tmp_home);
+    }
+
+    #[test]
+    fn test_cron_update_script_only_null_prompt_and_schedule_transitions() {
+        let tmp_home = std::env::temp_dir().join(format!("mox_cron_edge_{}", crate::auth::random_hex(6)));
+        let cron_dir = tmp_home.join("cron");
+        std::fs::create_dir_all(&cron_dir).unwrap();
+        let jobs_file = cron_dir.join("jobs.json");
+
+        // Script-only job with explicit prompt: null and NO schedule_display key
+        let seed = json!({
+            "jobs": [
+                {
+                    "id": "scriptnull01",
+                    "name": "myges-calendar-sync",
+                    "schedule": { "kind": "interval", "minutes": 15, "display": "every 15m" },
+                    "prompt": null,
+                    "script": "kordis_sync.sh",
+                    "no_agent": true,
+                    "enabled": true
+                }
+            ]
+        });
+        std::fs::write(&jobs_file, serde_json::to_string_pretty(&seed).unwrap()).unwrap();
+
+        // Edge cases of parse_cron_schedule
+        assert_eq!(parse_cron_schedule("0 8 * * *")["kind"], "cron");
+        assert_eq!(parse_cron_schedule("0 8 * * *")["expr"], "0 8 * * *");
+        assert_eq!(parse_cron_schedule("every 0m")["kind"], "cron");
+        assert_eq!(parse_cron_schedule("every -5m")["kind"], "cron");
+
+        let ctrl = DeckController::new(tmp_home.clone());
+
+        // Description-only update with unchanged schedule "every 15m" and prompt: None
+        let dto = ctrl
+            .update_cron(
+                "scriptnull01",
+                None,
+                Some("every 15m"),
+                Some("Synchronise le calendrier myGES."),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(dto.description, "Synchronise le calendrier myGES.");
+        assert_eq!(dto.prompt, "");
+        assert_eq!(dto.script, "kordis_sync.sh");
+        assert_eq!(dto.schedule, "every 15m");
+
+        let raw1: Value = serde_json::from_str(&std::fs::read_to_string(&jobs_file).unwrap()).unwrap();
+        let j1 = &raw1["jobs"][0];
+        assert!(j1["prompt"].is_null());
+        assert_eq!(j1["no_agent"], true);
+        assert_eq!(j1["schedule"], json!({ "kind": "interval", "minutes": 15, "display": "every 15m" }));
+        assert!(j1.get("schedule_display").is_none());
+
+        // Transition interval 15m -> 2h -> standard cron expression
+        let dto2 = ctrl
+            .update_cron("scriptnull01", None, Some("every 2h"), None, None, None, None)
+            .unwrap();
+        assert_eq!(dto2.schedule, "every 2h");
+        let raw2: Value = serde_json::from_str(&std::fs::read_to_string(&jobs_file).unwrap()).unwrap();
+        assert_eq!(raw2["jobs"][0]["schedule"], json!({ "kind": "interval", "minutes": 120, "display": "every 2h" }));
+
+        let dto3 = ctrl
+            .update_cron("scriptnull01", None, Some("0 8 * * *"), None, None, None, None)
+            .unwrap();
+        assert_eq!(dto3.schedule, "0 8 * * *");
+        let raw3: Value = serde_json::from_str(&std::fs::read_to_string(&jobs_file).unwrap()).unwrap();
+        assert_eq!(raw3["jobs"][0]["schedule"], json!({ "kind": "cron", "expr": "0 8 * * *", "display": "0 8 * * *" }));
+        assert_eq!(raw3["jobs"][0]["no_agent"], true);
+
+        // Missing ID returns error
+        assert!(ctrl.update_cron("does-not-exist", None, None, Some("x"), None, None, None).is_err());
+
+        let _ = std::fs::remove_dir_all(tmp_home);
     }
 }

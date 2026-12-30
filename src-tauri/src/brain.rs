@@ -76,6 +76,8 @@ pub struct CoachingSummaryDTO {
     pub wishlist_alerts: Vec<AgentNotificationDTO>,
 }
 
+pub const NOTIFICATION_RETENTION_SECS: f64 = 3.0 * 86_400.0;
+
 pub enum UpsertOutcome {
     Inserted(i64),
     Updated(i64),
@@ -226,6 +228,8 @@ impl BrainDatabase {
             );
             CREATE INDEX IF NOT EXISTS idx_agent_notifications_status_created
             ON agent_notifications(status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_notifications_created_at
+            ON agent_notifications(created_at);
             CREATE TABLE IF NOT EXISTS sentinel_rules (
                 tool_pattern TEXT PRIMARY KEY,
                 access_level TEXT NOT NULL DEFAULT 'read',
@@ -665,6 +669,19 @@ impl BrainDatabase {
         .unwrap_or(0)
     }
 
+    pub fn prune_old_notifications(&self, max_age_secs: f64) -> i64 {
+        let Ok(conn) = self.connect() else {
+            return 0;
+        };
+        let cutoff = now_ts() - max_age_secs.max(0.0);
+        conn.execute(
+            "DELETE FROM agent_notifications WHERE created_at < ?1",
+            params![cutoff],
+        )
+        .map(|n| n as i64)
+        .unwrap_or(0)
+    }
+
     // MARK: Sentinel
 
     pub fn list_sentinel_rules(&self) -> Vec<SentinelRuleDTO> {
@@ -911,6 +928,110 @@ mod tests {
         assert!(db.delete_memory(id));
         assert_eq!(db.stats().active, 0);
         assert_eq!(db.stats().archived, 1);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_prune_old_notifications_3_days() {
+        let tmp = std::env::temp_dir().join(format!("mox_prune_{}.db", crate::auth::random_hex(6)));
+        let db = BrainDatabase::new(tmp.clone());
+        let conn = db.connect().unwrap();
+        let now = now_ts();
+        let old_ts = now - (4.0 * 86_400.0);
+        let recent_ts = now - (2.0 * 86_400.0);
+
+        for (idx, status) in ["unread", "read", "replied", "archived"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO agent_notifications (title, subtitle, message, category, source, status, created_at, updated_at)
+                 VALUES (?1, '', 'old msg', 'general', 'test', ?2, ?3, ?3)",
+                params![format!("Old {idx}"), status, old_ts],
+            )
+            .unwrap();
+        }
+        for (idx, status) in ["unread", "read"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO agent_notifications (title, subtitle, message, category, source, status, created_at, updated_at)
+                 VALUES (?1, '', 'recent msg', 'general', 'test', ?2, ?3, ?3)",
+                params![format!("Recent {idx}"), status, recent_ts],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let pruned = db.prune_old_notifications(NOTIFICATION_RETENTION_SECS);
+        assert_eq!(pruned, 4);
+
+        let remaining = db.list_notifications(true, 100, None);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|n| n.title.starts_with("Recent ")));
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_brain_filter_by_kind_and_search() {
+        let tmp = std::env::temp_dir().join(format!("mox_kinds_{}.db", crate::auth::random_hex(6)));
+        let db = BrainDatabase::new(tmp.clone());
+        db.remember("Proxmox PVE host runs on 10.0.0.10", "infra", "Proxmox", "homelab,pve", 8, "test").unwrap();
+        db.remember("TrueNAS backup pool uses ZFS mirror", "infra", "TrueNAS", "homelab,zfs", 7, "test").unwrap();
+        db.remember("Always run cargo test before building bundle", "procedure", "Build check", "rust,mox", 9, "test").unwrap();
+        db.remember("User prefers dark charcoal theme", "preference", "UI theme", "ui", 6, "test").unwrap();
+        db.remember("Docker restart procedure on VM110", "fact", "VM110 note", "docker", 5, "test").unwrap();
+
+        let stats = db.stats();
+        assert_eq!(stats.active, 5);
+        assert_eq!(stats.by_kind.get("infra").copied(), Some(2));
+        assert_eq!(stats.by_kind.get("procedure").copied(), Some(1));
+        assert_eq!(stats.by_kind.get("preference").copied(), Some(1));
+        assert_eq!(stats.by_kind.get("fact").copied(), Some(1));
+
+        let infra = db.list_memories(Some("infra"), 50);
+        assert_eq!(infra.len(), 2);
+        assert!(infra.iter().all(|m| m.kind == "infra"));
+
+        let proc_hits = db.search_memories("cargo", Some("procedure"), 50);
+        assert_eq!(proc_hits.len(), 1);
+        assert_eq!(proc_hits[0].kind, "procedure");
+        assert!(db.search_memories("cargo", Some("infra"), 50).is_empty());
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_prune_old_notifications_exact_boundary() {
+        let tmp = std::env::temp_dir().join(format!("mox_prune_edge_{}.db", crate::auth::random_hex(6)));
+        let db = BrainDatabase::new(tmp.clone());
+        // Empty table returns 0
+        assert_eq!(db.prune_old_notifications(NOTIFICATION_RETENTION_SECS), 0);
+
+        let conn = db.connect().unwrap();
+        let now = now_ts();
+        let just_expired = now - NOTIFICATION_RETENTION_SECS - 2.0;
+        let just_valid = now - NOTIFICATION_RETENTION_SECS + 5.0;
+
+        conn.execute(
+            "INSERT INTO agent_notifications (title, subtitle, message, category, source, status, created_at, updated_at)
+             VALUES ('BoundaryExpired', '', 'expired', 'general', 'test', 'unread', ?1, ?1)",
+            params![just_expired],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_notifications (title, subtitle, message, category, source, status, created_at, updated_at)
+             VALUES ('BoundaryValid', '', 'valid', 'general', 'test', 'unread', ?1, ?1)",
+            params![just_valid],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(db.prune_old_notifications(NOTIFICATION_RETENTION_SECS), 1);
+        let remaining = db.list_notifications(true, 50, None);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].title, "BoundaryValid");
+
+        // Negative max_age_secs clamps to 0.0 and removes rows strictly before now
+        assert_eq!(db.prune_old_notifications(-10.0), 1);
+        assert!(db.list_notifications(true, 50, None).is_empty());
+
         let _ = std::fs::remove_file(tmp);
     }
 }

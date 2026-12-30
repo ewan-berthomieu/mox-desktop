@@ -333,6 +333,17 @@ mod tests {
     }
 
     #[test]
+    fn test_sse_preserves_event_id_for_resume() {
+        let mut p = SseParser::new();
+        assert!(p.feed_line("id: 42").is_none());
+        assert!(p.feed_line("event: message.delta").is_none());
+        assert!(p.feed_line("data: {\"delta\":\"hi\"}").is_none());
+        let frame = p.feed_line("").expect("expected frame");
+        assert_eq!(frame.id.as_deref(), Some("42"));
+        assert_eq!(frame.event.as_deref(), Some("message.delta"));
+    }
+
+    #[test]
     fn test_parse_thinking_progress() {
         let frame = SseFrame {
             event: Some("tool.progress".into()),

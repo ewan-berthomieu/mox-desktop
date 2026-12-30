@@ -160,112 +160,268 @@ impl MoxClient {
         let run_id_task = run_id.clone();
         let handle = tokio::spawn(async move {
             let prefix = profile_prefix(&profile);
-            let path = format!("/api/hermes{prefix}/v1/runs/{run_id_task}/events");
-            let url = format!("{DEFAULT_COMPANION_URL}{path}");
+            let events_path = format!("/api/hermes{prefix}/v1/runs/{run_id_task}/events");
+            let events_url = format!("{DEFAULT_COMPANION_URL}{events_path}");
+            let status_path = format!("/api/hermes{prefix}/v1/runs/{run_id_task}");
 
-            let tok = match this.get_token(false).await {
-                Ok(t) => t,
-                Err(msg) => {
-                    let _ = app.emit(
-                        "mox://run-event",
-                        wrap_event_payload(&run_id_task, &HermesRunEvent::RunFailed { message: msg }),
-                    );
-                    return;
-                }
-            };
-
-            let resp = match this
-                .stream_http
-                .get(&url)
-                .bearer_auth(tok)
-                .header("Accept", "text/event-stream")
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = app.emit(
-                        "mox://run-event",
-                        wrap_event_payload(
-                            &run_id_task,
-                            &HermesRunEvent::RunFailed {
-                                message: format!("Flux SSE interrompu : {e}"),
-                            },
-                        ),
-                    );
-                    this.active_streams.lock().await.remove(&run_id_task);
-                    return;
-                }
-            };
-
-            if !resp.status().is_success() {
-                let code = resp.status().as_u16();
-                let _ = app.emit(
-                    "mox://run-event",
-                    wrap_event_payload(
-                        &run_id_task,
-                        &HermesRunEvent::RunFailed {
-                            message: format!("Flux SSE refusé (HTTP {code})"),
-                        },
-                    ),
-                );
-                this.active_streams.lock().await.remove(&run_id_task);
-                return;
-            }
-
-            let mut stream = resp.bytes_stream();
-            let mut parser = SseParser::new();
-            let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+            let mut last_event_id: Option<String> = None;
             let mut saw_terminal = false;
+            let max_attempts = 8u32;
 
-            while let Some(chunk_res) = stream.next().await {
-                let Ok(chunk) = chunk_res else {
-                    if !saw_terminal {
+            for attempt in 0..max_attempts {
+                // Before reconnecting, check authoritative run status in case the run finished while disconnected.
+                if attempt > 0 {
+                    let backoff_ms = (1000u64 * attempt as u64).min(3000);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+
+                    if let Ok(st_val) = this.request_json("GET", &status_path, None).await {
+                        let status = st_val
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        match status.as_str() {
+                            "completed" => {
+                                let final_resp = st_val
+                                    .get("output")
+                                    .or_else(|| st_val.get("final_response"))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string());
+                                let session_id = st_val
+                                    .get("session_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string());
+                                let _ = app.emit(
+                                    "mox://run-event",
+                                    wrap_event_payload(
+                                        &run_id_task,
+                                        &HermesRunEvent::RunCompleted {
+                                            final_response: final_resp,
+                                            session_id,
+                                        },
+                                    ),
+                                );
+                                saw_terminal = true;
+                                break;
+                            }
+                            "cancelled" | "interrupted" | "stopped" => {
+                                let _ = app.emit(
+                                    "mox://run-event",
+                                    wrap_event_payload(&run_id_task, &HermesRunEvent::RunCancelled),
+                                );
+                                saw_terminal = true;
+                                break;
+                            }
+                            "failed" => {
+                                let msg = st_val
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Exécution échouée")
+                                    .to_string();
+                                let _ = app.emit(
+                                    "mox://run-event",
+                                    wrap_event_payload(
+                                        &run_id_task,
+                                        &HermesRunEvent::RunFailed { message: msg },
+                                    ),
+                                );
+                                saw_terminal = true;
+                                break;
+                            }
+                            _ => {
+                                // Still queued / running / waiting_for_approval -> resume SSE stream below.
+                            }
+                        }
+                    }
+                }
+
+                let tok = match this.get_token(attempt > 0).await {
+                    Ok(t) => t,
+                    Err(msg) => {
+                        if attempt + 1 >= max_attempts {
+                            let _ = app.emit(
+                                "mox://run-event",
+                                wrap_event_payload(&run_id_task, &HermesRunEvent::RunFailed { message: msg }),
+                            );
+                        }
+                        continue;
+                    }
+                };
+
+                let mut req = this
+                    .stream_http
+                    .get(&events_url)
+                    .bearer_auth(tok)
+                    .header("Accept", "text/event-stream");
+                if let Some(ref lei) = last_event_id {
+                    req = req.header("Last-Event-ID", lei);
+                }
+
+                let resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if attempt + 1 >= max_attempts {
+                            let _ = app.emit(
+                                "mox://run-event",
+                                wrap_event_payload(
+                                    &run_id_task,
+                                    &HermesRunEvent::RunFailed {
+                                        message: format!("Flux SSE interrompu : {e}"),
+                                    },
+                                ),
+                            );
+                        }
+                        continue;
+                    }
+                };
+
+                if !resp.status().is_success() {
+                    let code = resp.status().as_u16();
+                    if code == 404 {
+                        // Run expired or unknown: let caller/UI resync from session messages.
+                        let _ = app.emit(
+                            "mox://run-event",
+                            wrap_event_payload(
+                                &run_id_task,
+                                &HermesRunEvent::RunCompleted {
+                                    final_response: None,
+                                    session_id: None,
+                                },
+                            ),
+                        );
+                        saw_terminal = true;
+                        break;
+                    }
+                    if attempt + 1 >= max_attempts {
                         let _ = app.emit(
                             "mox://run-event",
                             wrap_event_payload(
                                 &run_id_task,
                                 &HermesRunEvent::RunFailed {
-                                    message: "Connexion SSE coupée".to_string(),
+                                    message: format!("Flux SSE refusé (HTTP {code})"),
                                 },
                             ),
                         );
                     }
-                    break;
-                };
-                for byte in chunk {
-                    if byte == b'\n' {
-                        let line = String::from_utf8_lossy(&line_buf).to_string();
-                        line_buf.clear();
-                        if let Some(frame) = parser.feed_line(&line) {
-                            let evt = parse_hermes_event(&frame);
-                            if matches!(
-                                evt,
-                                HermesRunEvent::RunCompleted { .. }
-                                    | HermesRunEvent::RunFailed { .. }
-                                    | HermesRunEvent::RunCancelled
-                            ) {
-                                saw_terminal = true;
+                    continue;
+                }
+
+                let mut stream = resp.bytes_stream();
+                let mut parser = SseParser::new();
+                let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+
+                while let Some(chunk_res) = stream.next().await {
+                    let Ok(chunk) = chunk_res else {
+                        break;
+                    };
+                    for byte in chunk {
+                        if byte == b'\n' {
+                            let line = String::from_utf8_lossy(&line_buf).to_string();
+                            line_buf.clear();
+                            if let Some(frame) = parser.feed_line(&line) {
+                                if let Some(ref id) = frame.id {
+                                    if !id.is_empty() {
+                                        last_event_id = Some(id.clone());
+                                    }
+                                }
+                                let evt = parse_hermes_event(&frame);
+                                if matches!(
+                                    evt,
+                                    HermesRunEvent::RunCompleted { .. }
+                                        | HermesRunEvent::RunFailed { .. }
+                                        | HermesRunEvent::RunCancelled
+                                ) {
+                                    saw_terminal = true;
+                                }
+                                let _ = app.emit("mox://run-event", wrap_event_payload(&run_id_task, &evt));
                             }
-                            let _ = app.emit("mox://run-event", wrap_event_payload(&run_id_task, &evt));
+                        } else {
+                            line_buf.push(byte);
                         }
+                    }
+                }
+
+                if !line_buf.is_empty() {
+                    let line = String::from_utf8_lossy(&line_buf).to_string();
+                    if let Some(frame) = parser.feed_line(&line) {
+                        if let Some(ref id) = frame.id {
+                            if !id.is_empty() {
+                                last_event_id = Some(id.clone());
+                            }
+                        }
+                        let evt = parse_hermes_event(&frame);
+                        if matches!(
+                            evt,
+                            HermesRunEvent::RunCompleted { .. }
+                                | HermesRunEvent::RunFailed { .. }
+                                | HermesRunEvent::RunCancelled
+                        ) {
+                            saw_terminal = true;
+                        }
+                        let _ = app.emit("mox://run-event", wrap_event_payload(&run_id_task, &evt));
+                    }
+                }
+                if let Some(frame) = parser.flush() {
+                    if let Some(ref id) = frame.id {
+                        if !id.is_empty() {
+                            last_event_id = Some(id.clone());
+                        }
+                    }
+                    let evt = parse_hermes_event(&frame);
+                    if matches!(
+                        evt,
+                        HermesRunEvent::RunCompleted { .. }
+                            | HermesRunEvent::RunFailed { .. }
+                            | HermesRunEvent::RunCancelled
+                    ) {
+                        saw_terminal = true;
+                    }
+                    let _ = app.emit("mox://run-event", wrap_event_payload(&run_id_task, &evt));
+                }
+
+                if saw_terminal {
+                    break;
+                }
+            }
+
+            if !saw_terminal {
+                // Final safety poll so the UI never stays stuck streaming forever
+                if let Ok(st_val) = this.request_json("GET", &status_path, None).await {
+                    let status = st_val.get("status").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                    if status == "completed" {
+                        let final_resp = st_val
+                            .get("output")
+                            .or_else(|| st_val.get("final_response"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                        let _ = app.emit(
+                            "mox://run-event",
+                            wrap_event_payload(
+                                &run_id_task,
+                                &HermesRunEvent::RunCompleted {
+                                    final_response: final_resp,
+                                    session_id: st_val.get("session_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                                },
+                            ),
+                        );
+                    } else if matches!(status.as_str(), "cancelled" | "interrupted" | "stopped") {
+                        let _ = app.emit("mox://run-event", wrap_event_payload(&run_id_task, &HermesRunEvent::RunCancelled));
                     } else {
-                        line_buf.push(byte);
+                        let _ = app.emit(
+                            "mox://run-event",
+                            wrap_event_payload(
+                                &run_id_task,
+                                &HermesRunEvent::RunFailed {
+                                    message: "Connexion SSE interrompue".to_string(),
+                                },
+                            ),
+                        );
                     }
                 }
             }
 
-            if !line_buf.is_empty() {
-                let line = String::from_utf8_lossy(&line_buf).to_string();
-                if let Some(frame) = parser.feed_line(&line) {
-                    let evt = parse_hermes_event(&frame);
-                    let _ = app.emit("mox://run-event", wrap_event_payload(&run_id_task, &evt));
-                }
-            }
-            if let Some(frame) = parser.flush() {
-                let evt = parse_hermes_event(&frame);
-                let _ = app.emit("mox://run-event", wrap_event_payload(&run_id_task, &evt));
-            }
             this.active_streams.lock().await.remove(&run_id_task);
         });
 

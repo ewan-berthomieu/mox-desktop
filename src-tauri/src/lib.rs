@@ -11,7 +11,7 @@ pub mod telemetry;
 
 use auth::{CompanionAuth, PairingQRResponse};
 use base64::Engine;
-use brain::BrainDatabase;
+use brain::{BrainDatabase, NOTIFICATION_RETENTION_SECS};
 use client::{profile_prefix, MoxClient};
 use phone_hub::PhoneNodeHub;
 use projects::ProjectsManager;
@@ -35,6 +35,15 @@ struct AppState {
     client: Arc<MoxClient>,
     auth: Arc<CompanionAuth>,
     projects: Arc<ProjectsManager>,
+}
+
+struct TrayMenuState {
+    open_deck: MenuItem<tauri::Wry>,
+    open: MenuItem<tauri::Wry>,
+    qr: MenuItem<tauri::Wry>,
+    unload: MenuItem<tauri::Wry>,
+    restart_splash: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
 }
 
 #[tauri::command]
@@ -91,18 +100,61 @@ async fn notify_theme_changed(app: AppHandle, theme: String) -> Result<(), Strin
 }
 
 #[tauri::command]
+async fn notify_lang_changed(
+    app: AppHandle,
+    tray_menu: State<'_, TrayMenuState>,
+    lang: String,
+) -> Result<(), String> {
+    let is_en = lang.trim().eq_ignore_ascii_case("en");
+    let norm = if is_en { "en" } else { "fr" };
+    if is_en {
+        let _ = tray_menu.open_deck.set_text("Open Deck");
+        let _ = tray_menu.open.set_text("Open MOX");
+        let _ = tray_menu.qr.set_text("Pair iPhone (QR)…");
+        let _ = tray_menu.unload.set_text("Unload / Load LLM");
+        let _ = tray_menu.restart_splash.set_text("Restart Splash");
+        let _ = tray_menu.quit.set_text("Quit MOX");
+    } else {
+        let _ = tray_menu.open_deck.set_text("Ouvrir le Deck");
+        let _ = tray_menu.open.set_text("Ouvrir MOX en grand");
+        let _ = tray_menu.qr.set_text("Appairer iPhone (QR)…");
+        let _ = tray_menu.unload.set_text("Décharger / Charger LLM");
+        let _ = tray_menu.restart_splash.set_text("Redémarrer Splash");
+        let _ = tray_menu.quit.set_text("Quitter MOX");
+    }
+    let _ = app.emit("mox://lang-changed", json!({ "lang": norm }));
+    Ok(())
+}
+
+#[tauri::command]
 async fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+fn escape_applescript_string(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
+        .flat_map(|c| match c {
+            '\\' => vec!['\\', '\\'],
+            '"' => vec!['\\', '"'],
+            other => vec![other],
+        })
+        .collect()
+}
+
 #[tauri::command]
-async fn pick_folder_dialog() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(|| {
+async fn pick_folder_dialog(prompt: Option<String>) -> Result<Option<String>, String> {
+    let label = prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Choisir un dossier de travail MOX")
+        .to_string();
+    let escaped = escape_applescript_string(&label);
+    let script = format!(r#"POSIX path of (choose folder with prompt "{escaped}")"#);
+    tokio::task::spawn_blocking(move || {
         let out = std::process::Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                r#"POSIX path of (choose folder with prompt "Choisir un dossier de travail MOX")"#,
-            ])
+            .args(["-e", &script])
             .output()
             .map_err(|e| format!("Sélecteur macOS indisponible : {e}"))?;
         if !out.status.success() {
@@ -381,7 +433,7 @@ pub fn run() {
 
     let companion_state = CompanionState {
         auth: Arc::clone(&auth),
-        brain,
+        brain: Arc::clone(&brain),
         deck: Arc::clone(&deck),
         projects: Arc::clone(&projects),
         phone_hub,
@@ -389,6 +441,8 @@ pub fn run() {
         ultra_media,
         http,
     };
+
+    let brain_for_prune = Arc::clone(&brain);
 
     let app_state = AppState {
         client: Arc::new(MoxClient::new()),
@@ -420,6 +474,19 @@ pub fn run() {
                 }
             });
 
+            // Automatic inbox retention purge (3 days) at startup and every 3600s
+            let prune_brain = Arc::clone(&brain_for_prune);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let b = Arc::clone(&prune_brain);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        b.prune_old_notifications(NOTIFICATION_RETENTION_SECS);
+                    })
+                    .await;
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                }
+            });
+
             // Create hidden Menu Bar Deck Popover window ("deck")
             let _deck_win = WebviewWindowBuilder::new(
                 app,
@@ -444,6 +511,15 @@ pub fn run() {
             let restart_splash_i = MenuItem::with_id(app, "restart_splash", "Redémarrer Splash", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quitter MOX", true, None::<&str>)?;
+
+            app.manage(TrayMenuState {
+                open_deck: open_deck_i.clone(),
+                open: open_i.clone(),
+                qr: qr_i.clone(),
+                unload: unload_i.clone(),
+                restart_splash: restart_splash_i.clone(),
+                quit: quit_i.clone(),
+            });
 
             let menu = Menu::with_items(
                 app,
@@ -558,6 +634,7 @@ pub fn run() {
             open_main_window,
             hide_deck_window,
             notify_theme_changed,
+            notify_lang_changed,
             quit_app,
             pick_folder_dialog,
             open_in_finder,

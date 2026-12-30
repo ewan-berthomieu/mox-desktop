@@ -106,9 +106,12 @@ fn build_router(state: CompanionState) -> Router {
         .route("/api/brain/forget-topic", post(handle_brain_forget_topic))
         .route("/api/brain/export", get(handle_brain_export))
         // Crons
-        .route("/api/crons", get(handle_crons_list))
+        .route("/api/crons", get(handle_crons_list).post(handle_crons_create))
         .route("/api/crons/create", post(handle_crons_create))
-        .route("/api/crons/{id}", delete(handle_crons_delete))
+        .route(
+            "/api/crons/{id}",
+            patch(handle_crons_update).delete(handle_crons_delete),
+        )
         .route("/api/crons/{id}/run", post(handle_crons_run))
         .route("/api/crons/{id}/toggle", post(handle_crons_toggle))
         // Notifications
@@ -637,19 +640,79 @@ async fn handle_crons_list(State(state): State<CompanionState>) -> impl IntoResp
 struct CronCreateReq {
     name: String,
     schedule: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
     prompt: String,
+    #[serde(default)]
+    script: String,
     #[serde(default = "default_true")]
     enabled: bool,
 }
 fn default_true() -> bool { true }
 
+#[derive(Deserialize)]
+struct CronUpdateReq {
+    name: Option<String>,
+    schedule: Option<String>,
+    description: Option<String>,
+    prompt: Option<String>,
+    script: Option<String>,
+    enabled: Option<bool>,
+}
+
 async fn handle_crons_create(
     State(state): State<CompanionState>,
     Json(body): Json<CronCreateReq>,
 ) -> impl IntoResponse {
-    match state.deck.create_cron(&body.name, &body.schedule, &body.prompt, body.enabled) {
-        Ok(id) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": format!("Routine créée ({id})") }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+    match state.deck.create_cron(
+        &body.name,
+        &body.schedule,
+        &body.description,
+        &body.prompt,
+        &body.script,
+        body.enabled,
+    ) {
+        Ok(id) => (
+            StatusCode::CREATED,
+            Json(json!({ "ok": true, "id": id, "message": format!("Routine créée ({id})") })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_crons_update(
+    State(state): State<CompanionState>,
+    Path(id): Path<String>,
+    Json(body): Json<CronUpdateReq>,
+) -> impl IntoResponse {
+    match state.deck.update_cron(
+        &id,
+        body.name.as_deref(),
+        body.schedule.as_deref(),
+        body.description.as_deref(),
+        body.prompt.as_deref(),
+        body.script.as_deref(),
+        body.enabled,
+    ) {
+        Ok(job) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "job": job, "message": "Routine mise à jour" })),
+        )
+            .into_response(),
+        Err(e) => {
+            let status = if e.contains("introuvable") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "message": e }))).into_response()
+        }
     }
 }
 
@@ -1125,6 +1188,9 @@ async fn handle_hermes_proxy(
     if let Some(acc) = headers.get(header::ACCEPT) {
         proxy_req = proxy_req.header(header::ACCEPT, acc);
     }
+    if let Some(lei) = headers.get("last-event-id") {
+        proxy_req = proxy_req.header("Last-Event-ID", lei);
+    }
     if !body_bytes.is_empty() {
         proxy_req = proxy_req.body(body_bytes);
     }
@@ -1157,4 +1223,165 @@ async fn handle_hermes_proxy(
     builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "Proxy error").into_response()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_companion_router_cron_patch_and_brain_kind_filter() {
+        let tmp_home = std::env::temp_dir().join(format!("mox_srv_test_{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(tmp_home.join("cron")).unwrap();
+        let jobs_file = tmp_home.join("cron/jobs.json");
+        std::fs::write(&jobs_file, r#"{"jobs":[]}"#).unwrap();
+
+        let auth = Arc::new(CompanionAuth::new(tmp_home.clone()));
+        let token = auth.load_or_create_token();
+        let brain = Arc::new(BrainDatabase::new(tmp_home.join("brain.db")));
+        brain.remember("Proxmox host", "infra", "PVE", "homelab", 8, "test").unwrap();
+        brain.remember("User dark theme", "preference", "UI", "ui", 6, "test").unwrap();
+
+        let deck = Arc::new(DeckController::new(tmp_home.clone()));
+        let projects = Arc::new(ProjectsManager::new(tmp_home.clone()));
+        let phone_hub = Arc::new(PhoneNodeHub::new());
+        let browser = Arc::new(LiveBrowserController::new(tmp_home.clone()));
+        let ultra_media = Arc::new(UltraMediaCoordinator::new());
+
+        let state = CompanionState {
+            auth,
+            brain,
+            deck,
+            projects,
+            phone_hub,
+            browser,
+            ultra_media,
+            http: reqwest::Client::new(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Public /api/ping
+        let ping_resp = client.get(format!("{base}/api/ping")).send().await.unwrap();
+        assert_eq!(ping_resp.status(), StatusCode::OK);
+        let ping_json: Value = ping_resp.json().await.unwrap();
+        assert_eq!(ping_json["ok"], true);
+        assert_eq!(ping_json["version"], "4.2.0");
+
+        // 2. Auth enforced on /api/crons
+        let unauth = client.get(format!("{base}/api/crons")).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Create cron via /api/crons/create, then PATCH /api/crons/{id}
+        let created_resp = client
+            .post(format!("{base}/api/crons/create"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "name": "test-script-job",
+                "schedule": "every 15m",
+                "description": "Description initiale",
+                "script": "sync.sh",
+                "enabled": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
+        let created_json: Value = created_resp.json().await.unwrap();
+        let cron_id = created_json["id"].as_str().unwrap().to_string();
+
+        let patch_resp = client
+            .patch(format!("{base}/api/crons/{cron_id}"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "description": "Description mise à jour via PATCH",
+                "schedule": "every 15m"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_json: Value = patch_resp.json().await.unwrap();
+        assert_eq!(patch_json["job"]["description"], "Description mise à jour via PATCH");
+        assert_eq!(patch_json["job"]["script"], "sync.sh");
+        assert_eq!(patch_json["job"]["schedule"], "every 15m");
+
+        let not_found_resp = client
+            .patch(format!("{base}/api/crons/nonexistent99"))
+            .bearer_auth(&token)
+            .json(&json!({ "description": "x" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+
+        // 3b. Create cron via POST /api/crons (UI route) with { name, schedule, description, prompt }
+        let ui_created_resp = client
+            .post(format!("{base}/api/crons"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "name": "test-ui-prompt-job",
+                "schedule": "0 8 * * *",
+                "description": "Routine créée via POST /api/crons",
+                "prompt": "Résumé matinal rapide"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ui_created_resp.status(), StatusCode::CREATED);
+        let ui_created_json: Value = ui_created_resp.json().await.unwrap();
+        assert_eq!(ui_created_json["ok"], true);
+        let ui_cron_id = ui_created_json["id"].as_str().unwrap().to_string();
+
+        let crons_list: Vec<Value> = client
+            .get(format!("{base}/api/crons"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(crons_list.len(), 2);
+        let ui_item = crons_list.iter().find(|j| j["id"] == ui_cron_id).unwrap();
+        assert_eq!(ui_item["description"], "Routine créée via POST /api/crons");
+        assert_eq!(ui_item["prompt"], "Résumé matinal rapide");
+        assert_eq!(ui_item["schedule"], "0 8 * * *");
+
+        // 4. Brain filter by kind matches stats
+        let stats_json: Value = client
+            .get(format!("{base}/api/brain/stats"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stats_json["byKind"]["infra"], 1);
+        assert_eq!(stats_json["byKind"]["preference"], 1);
+
+        let infra_list: Vec<Value> = client
+            .get(format!("{base}/api/brain/memories?kind=infra"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(infra_list.len(), 1);
+        assert_eq!(infra_list[0]["kind"], "infra");
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(tmp_home);
+    }
 }

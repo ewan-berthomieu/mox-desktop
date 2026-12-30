@@ -6,6 +6,7 @@ import {
   apiRequest,
   bindSessionProject,
   closeWorkspace,
+  createCron,
   createProject,
   createSession,
   deleteSession,
@@ -29,6 +30,7 @@ import {
   startChatRun,
   steerChatRun,
   stopChatRun,
+  updateCron,
   type ApprovalDTO,
   type ArtifactDTO,
   type AvailableFolderDTO,
@@ -49,11 +51,13 @@ import {
   type SentinelRuleDTO,
   type SessionDTO,
 } from "./api";
+import { getLang, setLang, t, translateBackendToast, translateMediaResult, type Lang } from "./i18n";
 import { escapeHtml, formatTimer } from "./markdown";
-import { renderChatView, type ChatViewState } from "./views/chat";
+import { renderChatView, type ChatViewState, type ComposerDropdown } from "./views/chat";
 import { initDeckPopover, pushHistory, type TelemetryHistory } from "./views/deck_popover";
 import { renderDeckEnergyPanel, renderSettingsPanel } from "./views/deck_settings";
 import {
+  createInitialPanelsState,
   renderBrainPanel,
   renderBrowserPanel,
   renderCronsPanel,
@@ -76,17 +80,26 @@ type ViewName =
   | "settings";
 
 const ICONS = {
-  chat: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
-  inbox: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>`,
-  brain: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 7l3 3M17 7l-3 3M7 17l3-3M17 17l-3-3"/></svg>`,
-  crons: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>`,
-  sentinel: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
-  media: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`,
-  browser: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>`,
-  deck: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>`,
-  settings: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.63.16 1.15.61 1.38 1.22H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
-  folder: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;flex-shrink:0"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
-  plus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+  chat: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+  inbox: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>`,
+  brain: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 7l3 3M17 7l-3 3M7 17l3-3M17 17l-3-3"/></svg>`,
+  crons: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>`,
+  sentinel: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
+  media: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`,
+  browser: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>`,
+  deck: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>`,
+  settings: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.63.16 1.15.61 1.38 1.22H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  folder: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+  playground: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5a8.5 8.5 0 0 1 0 11M8 2.5a8.5 8.5 0 0 0 0 11"/></svg>`,
+  plus: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+  close: `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>`,
+  more: `<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></svg>`,
+  chevronDown: `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>`,
+  chevronRight: `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"/></svg>`,
+  sidebarLeft: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>`,
+  sidebarRight: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>`,
+  sun: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="6.34"/></svg>`,
+  moon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`,
 };
 
 function startMainApp() {
@@ -117,6 +130,16 @@ function startMainApp() {
     wsModalFilter: "",
     wsMenuOpenId: null as string | null,
 
+    // Routine Create/Edit Modal
+    cronModalOpen: false,
+    cronEditingId: null as string | null,
+    cronFormName: "",
+    cronFormSchedule: "",
+    cronFormDesc: "",
+    cronFormScript: "",
+    cronFormPrompt: "",
+    cronFormEnabled: true,
+
     toast: null as { text: string; err: boolean } | null,
 
     // Antigravity Workspace + Playground state
@@ -135,6 +158,9 @@ function startMainApp() {
     activeSession: null as SessionDTO | null,
     activeRunId: null as string | null,
     activeRunSessionId: null as string | null,
+    lastRunEventAt: 0,
+    resyncInFlight: false,
+    lastResyncAt: 0,
 
     chat: {
       messages: [] as MessageDTO[],
@@ -153,42 +179,18 @@ function startMainApp() {
       activeWorkspace: null as ProjectDTO | null,
       workspaces: [] as ProjectDTO[],
       isNewDraft: true as boolean,
+      openDropdown: null as ComposerDropdown,
       expandedThinking: new Set<string>(),
       expandedToolGroups: new Set<string>(),
       expandedTools: new Set<string>(),
     } satisfies ChatViewState,
 
-    panels: {
-      notifications: [] as NotificationDTO[],
-      brainStats: null as BrainStatsDTO | null,
-      brainMemories: [] as BrainMemoryDTO[],
-      brainQuery: "",
-      crons: [] as CronJobDTO[],
-      sentinelRules: [] as SentinelRuleDTO[],
-      sentinelAudit: [] as SentinelAuditDTO[],
-      mediaStatus: null as MediaStatusDTO | null,
-      mediaBusy: false as boolean,
-      mediaPrompt: "",
-      mediaTier: "fast" as "fast" | "ultra",
-      mediaMode: "generate" as "generate" | "edit",
-      mediaResultB64: null as string | null,
-      mediaResultMessage: "",
-      mediaInputB64: null as string | null,
-      mediaInputName: "",
-      browserStatus: null as LiveBrowserStatusDTO | null,
-      browserScreenshotB64: null as string | null,
-      browserUrlInput: "",
-      artifacts: [] as ArtifactDTO[],
-      snapshot: null as DeckSnapshot | null,
-      activeProject: null as ProjectDTO | null,
-      activeProjectFiles: [] as ProjectFileEntry[],
-      allProjects: [] as ProjectDTO[],
-      hasActiveSession: false as boolean,
-    } satisfies PanelsState,
+    panels: createInitialPanelsState() satisfies PanelsState,
   };
 
   document.documentElement.dataset.theme = state.theme;
   document.documentElement.dataset.accent = state.accent;
+  document.documentElement.lang = getLang();
   let toastTimer: number | null = null;
 
   function showToast(text: string, err = false) {
@@ -238,6 +240,22 @@ function startMainApp() {
     state.panels.activeProject = ws;
     state.panels.allProjects = state.projects;
     state.panels.hasActiveSession = Boolean(state.activeSession);
+  }
+
+  function syncComposerDropdownDom() {
+    document.querySelectorAll<HTMLElement>(".mox-dd").forEach((dd) => {
+      const key = dd.dataset.dd as ComposerDropdown | undefined;
+      const isOpen = Boolean(key && state.chat.openDropdown === key);
+      dd.classList.toggle("open", isOpen);
+      const btn = dd.querySelector<HTMLElement>("[data-dd-trigger]");
+      if (btn) btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      const menu = dd.querySelector<HTMLElement>(".mox-dd-menu");
+      if (menu) {
+        menu.classList.toggle("open", isOpen);
+        if (isOpen) menu.removeAttribute("hidden");
+        else menu.setAttribute("hidden", "");
+      }
+    });
   }
 
   async function refreshActiveProjectFiles() {
@@ -294,7 +312,7 @@ function startMainApp() {
         <div class="session-row ${isAct ? "active" : ""}" data-select-session="${escapeHtml(s.id)}">
           ${isRun ? `<span class="run-dot"></span>` : ""}
           <span class="session-title">${escapeHtml(s.title)}</span>
-          <button class="session-del" data-del-session="${escapeHtml(s.id)}" title="Supprimer">✕</button>
+          <button class="session-del" data-del-session="${escapeHtml(s.id)}" title="${escapeHtml(t("session_delete_title"))}">${ICONS.close}</button>
         </div>
       `;
     };
@@ -312,17 +330,17 @@ function startMainApp() {
         return `
           <div class="ws-group">
             <div class="ws-row ${!state.activeSession && state.draftWorkspaceId === p.id && state.view === "chat" ? "selected" : ""}" data-toggle-ws="${escapeHtml(p.id)}">
-              <span class="proj-caret">${expanded ? "▾" : "▸"}</span>
+              <span class="proj-caret">${expanded ? ICONS.chevronDown : ICONS.chevronRight}</span>
               ${ICONS.folder}
               <span class="ws-name" title="${escapeHtml(p.path)}">${escapeHtml(p.name)}</span>
-              <button class="ws-act" data-ws-new-chat="${escapeHtml(p.id)}" title="Nouvelle conversation dans ${escapeHtml(p.name)}">+</button>
-              <button class="ws-act" data-ws-menu-btn="${escapeHtml(p.id)}" title="Actions">⋯</button>
+              <button class="ws-act" data-ws-new-chat="${escapeHtml(p.id)}" title="${escapeHtml(t("ws_new_chat_in", { name: p.name }))}">${ICONS.plus}</button>
+              <button class="ws-act" data-ws-menu-btn="${escapeHtml(p.id)}" title="${escapeHtml(t("ws_actions"))}">${ICONS.more}</button>
             </div>
             ${
               menuOpen
                 ? `<div class="ws-menu">
-                    <button data-ws-finder="${escapeHtml(p.path)}">Ouvrir dans le Finder</button>
-                    <button data-ws-close="${escapeHtml(p.id)}">Fermer le workspace</button>
+                    <button data-ws-finder="${escapeHtml(p.path)}">${escapeHtml(t("ws_open_in_finder"))}</button>
+                    <button data-ws-close="${escapeHtml(p.id)}">${escapeHtml(t("ws_close"))}</button>
                   </div>`
                 : ""
             }
@@ -332,7 +350,7 @@ function startMainApp() {
                     ${
                       pSessions.length > 0
                         ? pSessions.map(sessionRow).join("")
-                        : `<div class="ws-empty">Aucune conversation</div>`
+                        : `<div class="ws-empty">${escapeHtml(t("ws_empty_conversations"))}</div>`
                     }
                   </div>`
                 : ""
@@ -344,26 +362,26 @@ function startMainApp() {
 
     return `
       <div class="ws-section-head">
-        <span>Workspaces</span>
-        <button class="ws-head-btn" id="open-ws-modal-btn" title="Ouvrir ou créer un workspace">+</button>
+        <span>${escapeHtml(t("workspaces_heading"))}</span>
+        <button class="ws-head-btn" id="open-ws-modal-btn" title="${escapeHtml(t("ws_open_create_title"))}">${ICONS.plus}</button>
       </div>
       ${
         workspacesHtml ||
-        `<button class="ws-placeholder-btn" id="open-ws-empty-btn">+ Ouvrir un dossier projet…</button>`
+        `<button class="ws-placeholder-btn" id="open-ws-empty-btn">${escapeHtml(t("ws_open_folder_empty"))}</button>`
       }
 
       <div class="ws-section-head" style="margin-top:14px">
         <span id="toggle-playground-head" style="cursor:pointer;display:flex;align-items:center;gap:4px">
-          <span class="proj-caret">${state.playgroundExpanded ? "▾" : "▸"}</span>
-          <span>Playground</span>
+          <span class="proj-caret">${state.playgroundExpanded ? ICONS.chevronDown : ICONS.chevronRight}</span>
+          <span>${escapeHtml(t("playground_heading"))}</span>
         </span>
-        <button class="ws-head-btn" id="playground-new-btn" title="Nouvelle conversation libre (sans projet)">+</button>
+        <button class="ws-head-btn" id="playground-new-btn" title="${escapeHtml(t("playground_new_title"))}">${ICONS.plus}</button>
       </div>
       ${
         state.playgroundExpanded || q
           ? freeSessions.length > 0
             ? `<div class="ws-playground-list">${freeSessions.map(sessionRow).join("")}</div>`
-            : `<div class="ws-empty" style="padding:4px 8px">Aucune conversation libre</div>`
+            : `<div class="ws-empty" style="padding:4px 8px">${escapeHtml(t("playground_empty_conversations"))}</div>`
           : ""
       }
     `;
@@ -376,54 +394,48 @@ function startMainApp() {
     </button>`;
   }
 
-  function render() {
+  function renderActiveViewHtml(): string {
+    switch (state.view) {
+      case "chat":
+        return renderChatView(state.chat);
+      case "inbox":
+        return renderInboxPanel(state.panels);
+      case "brain":
+        return renderBrainPanel(state.panels);
+      case "crons":
+        return renderCronsPanel(state.panels);
+      case "sentinel":
+        return renderSentinelPanel(state.panels);
+      case "media":
+        return renderMediaPanel(state.panels);
+      case "browser":
+        return renderBrowserPanel(state.panels);
+      case "deck":
+        return renderDeckEnergyPanel(buildDeckSettingsState());
+      case "settings":
+        return renderSettingsPanel(buildDeckSettingsState());
+    }
+  }
+
+  function renderAppShell() {
     syncWorkspaceContext();
     const app = document.getElementById("app")!;
     const unread = state.panels.notifications.filter((n) => n.status === "unread").length;
     const ws = state.chat.activeWorkspace;
 
     const titleMap: Record<ViewName, string> = {
-      chat: state.activeSession ? state.activeSession.title : "Nouvelle conversation",
-      inbox: "Inbox",
-      brain: "Cerveau",
-      crons: "Routines",
-      sentinel: "Sécurité Sentinel",
-      media: "Studio Photo",
-      browser: "Navigateur isolé",
-      deck: "Deck & Énergie",
-      settings: "Paramètres",
+      chat: state.activeSession ? state.activeSession.title : t("view_new_chat"),
+      inbox: t("view_inbox"),
+      brain: t("view_brain"),
+      crons: t("view_crons"),
+      sentinel: t("view_sentinel"),
+      media: t("view_media"),
+      browser: t("view_browser"),
+      deck: t("view_deck"),
+      settings: t("view_settings"),
     };
 
-    let mainHtml = "";
-    switch (state.view) {
-      case "chat":
-        mainHtml = renderChatView(state.chat);
-        break;
-      case "inbox":
-        mainHtml = renderInboxPanel(state.panels);
-        break;
-      case "brain":
-        mainHtml = renderBrainPanel(state.panels);
-        break;
-      case "crons":
-        mainHtml = renderCronsPanel(state.panels);
-        break;
-      case "sentinel":
-        mainHtml = renderSentinelPanel(state.panels);
-        break;
-      case "media":
-        mainHtml = renderMediaPanel(state.panels);
-        break;
-      case "browser":
-        mainHtml = renderBrowserPanel(state.panels);
-        break;
-      case "deck":
-        mainHtml = renderDeckEnergyPanel(buildDeckSettingsState());
-        break;
-      case "settings":
-        mainHtml = renderSettingsPanel(buildDeckSettingsState());
-        break;
-    }
+    const mainHtml = renderActiveViewHtml();
 
     const wsClasses = ["workspace"];
     if (!state.showLeft) wsClasses.push("no-left");
@@ -432,16 +444,16 @@ function startMainApp() {
     const breadcrumbHtml =
       state.view === "chat"
         ? ws
-          ? `<button class="proj-badge" id="topbar-proj-badge" title="${escapeHtml(ws.path)}">📁 ${escapeHtml(ws.name)}</button><span class="bc-sep">/</span>`
-          : `<span class="proj-badge free">✦ Playground</span><span class="bc-sep">/</span>`
+          ? `<button class="proj-badge" id="topbar-proj-badge" title="${escapeHtml(ws.path)}">${ICONS.folder}<span>${escapeHtml(ws.name)}</span></button><span class="bc-sep">/</span>`
+          : `<span class="proj-badge free">${ICONS.playground}<span>${escapeHtml(t("chat_pg_badge"))}</span></span><span class="bc-sep">/</span>`
         : "";
 
     app.innerHTML = `
       <div class="shell">
         <header class="topbar" data-tauri-drag-region>
           <div class="topbar-left">
-            <button class="icon-btn" id="toggle-left-btn" title="Barre latérale (⌘B)">◧</button>
-            <button class="icon-btn bordered" id="palette-btn" title="Palette (⌘K)">
+            <button class="icon-btn" id="toggle-left-btn" title="${escapeHtml(t("sidebar_toggle_title"))}">${ICONS.sidebarLeft}</button>
+            <button class="icon-btn bordered" id="palette-btn" title="${escapeHtml(t("palette_btn_title"))}">
               <span>⌘K</span>
             </button>
           </div>
@@ -450,30 +462,30 @@ function startMainApp() {
             <span class="topbar-title">${escapeHtml(titleMap[state.view])}</span>
             ${
               state.chat.isStreaming
-                ? `<span class="live-pill"><span class="spinner"></span><span>MOX travaille</span><span data-live-timer>${state.chat.streamingStartedAt ? formatTimer(state.chat.streamingStartedAt) : "0:00"}</span></span>`
+                ? `<span class="live-pill"><span class="spinner"></span><span>${escapeHtml(t("live_working"))}</span><span data-live-timer>${state.chat.streamingStartedAt ? formatTimer(state.chat.streamingStartedAt) : "0:00"}</span></span>`
                 : ""
             }
           </div>
           <div class="topbar-right">
-            <button class="icon-btn" id="theme-toggle-btn" title="Thème clair/sombre">${state.theme === "dark" ? "☀" : "☾"}</button>
-            <button class="icon-btn" id="toggle-right-btn" title="Inspecteur (⌘J)">◨</button>
+            <button class="icon-btn" id="theme-toggle-btn" title="${escapeHtml(t("theme_toggle_title"))}">${state.theme === "dark" ? ICONS.sun : ICONS.moon}</button>
+            <button class="icon-btn" id="toggle-right-btn" title="${escapeHtml(t("inspector_toggle_title"))}">${ICONS.sidebarRight}</button>
           </div>
         </header>
 
         <div class="${wsClasses.join(" ")}">
           <nav class="activity-rail">
             <div class="rail-group">
-              ${railBtn("chat", "Conversations", ICONS.chat)}
-              ${railBtn("inbox", "Inbox", ICONS.inbox, unread > 0 ? String(unread) : undefined)}
-              ${railBtn("brain", "Cerveau", ICONS.brain)}
-              ${railBtn("crons", "Routines", ICONS.crons)}
-              ${railBtn("sentinel", "Sécurité Sentinel", ICONS.sentinel)}
-              ${railBtn("media", "Studio Photo", ICONS.media)}
-              ${railBtn("browser", "Navigateur isolé", ICONS.browser)}
+              ${railBtn("chat", t("view_chat"), ICONS.chat)}
+              ${railBtn("inbox", t("view_inbox"), ICONS.inbox, unread > 0 ? String(unread) : undefined)}
+              ${railBtn("brain", t("view_brain"), ICONS.brain)}
+              ${railBtn("crons", t("view_crons"), ICONS.crons)}
+              ${railBtn("sentinel", t("view_sentinel"), ICONS.sentinel)}
+              ${railBtn("media", t("view_media"), ICONS.media)}
+              ${railBtn("browser", t("view_browser"), ICONS.browser)}
             </div>
             <div class="rail-group">
-              ${railBtn("deck", "Deck & Énergie", ICONS.deck)}
-              ${railBtn("settings", "Paramètres", ICONS.settings)}
+              ${railBtn("deck", t("view_deck"), ICONS.deck)}
+              ${railBtn("settings", t("view_settings"), ICONS.settings)}
             </div>
           </nav>
 
@@ -481,11 +493,11 @@ function startMainApp() {
             <div class="sidebar-top">
               <div class="brand">
                 <span class="brand-dot ${state.chat.isOnline ? "online" : ""}"></span>
-                <span>MOX</span>
+                <span>${escapeHtml(t("app_name"))}</span>
               </div>
-              <button class="icon-btn bordered sm-sq" id="new-chat-btn" title="Nouvelle conversation (⌘N)">+</button>
+              <button class="icon-btn bordered sm-sq" id="new-chat-btn" title="${escapeHtml(t("new_chat_title"))}">${ICONS.plus}</button>
             </div>
-            <input class="sidebar-search" id="sidebar-search-input" placeholder="Rechercher une conversation…" value="${escapeHtml(state.sidebarSearch)}" />
+            <input class="sidebar-search" id="sidebar-search-input" placeholder="${escapeHtml(t("sidebar_search_placeholder"))}" value="${escapeHtml(state.sidebarSearch)}" />
             <div class="sessions-list" id="sidebar-conv-list">
               ${renderSidebarConvList()}
             </div>
@@ -499,6 +511,7 @@ function startMainApp() {
       ${state.paletteOpen ? renderPalette() : ""}
       ${state.qrModalOpen ? renderQRModal() : ""}
       ${state.wsModalOpen ? renderWorkspaceModal() : ""}
+      ${state.cronModalOpen ? renderCronModal() : ""}
     `;
 
     bindEvents();
@@ -510,6 +523,10 @@ function startMainApp() {
     }
   }
 
+  function render() {
+    renderAppShell();
+  }
+
   function updateSidebarConvListOnly() {
     const el = document.getElementById("sidebar-conv-list");
     if (!el) return;
@@ -519,33 +536,38 @@ function startMainApp() {
 
   function paletteCommands() {
     const base = [
-      { id: "new-draft", label: "Nouvelle conversation (brouillon)", hint: "⌘N", run: () => void startNewConversationDraft(state.draftWorkspaceId) },
-      { id: "new-free", label: "Nouveau chat Playground (sans dossier)", hint: "libre", run: () => void startNewConversationDraft(null) },
-      { id: "open-ws", label: "Ouvrir ou créer un Workspace…", hint: "dossier", run: openWorkspaceModal },
-      { id: "go-chat", label: "Aller à Conversations", hint: "vue", run: () => switchView("chat") },
-      { id: "go-inbox", label: "Aller à Inbox", hint: "vue", run: () => switchView("inbox") },
-      { id: "go-brain", label: "Aller à Cerveau", hint: "vue", run: () => switchView("brain") },
-      { id: "go-crons", label: "Aller à Routines", hint: "vue", run: () => switchView("crons") },
-      { id: "go-sentinel", label: "Aller à Sécurité Sentinel", hint: "vue", run: () => switchView("sentinel") },
-      { id: "go-media", label: "Ouvrir Studio Photo", hint: "vue", run: () => switchView("media") },
-      { id: "go-browser", label: "Ouvrir Navigateur isolé", hint: "vue", run: () => switchView("browser") },
-      { id: "go-deck", label: "Aller à Deck & Énergie", hint: "télémétrie", run: () => switchView("deck") },
-      { id: "go-settings", label: "Ouvrir Paramètres", hint: "réglages", run: () => switchView("settings") },
-      { id: "pair-qr", label: "Appairer iPhone (QR code)", hint: "iOS", run: () => void openQRModal() },
-      { id: "toggle-theme", label: `Passer en mode ${state.theme === "dark" ? "clair" : "sombre"}`, hint: "thème", run: toggleTheme },
-      { id: "toggle-left", label: "Afficher / masquer la barre latérale", hint: "⌘B", run: () => { state.showLeft = !state.showLeft; render(); } },
-      { id: "toggle-right", label: "Afficher / masquer l'inspecteur", hint: "⌘J", run: () => { state.showRight = !state.showRight; render(); } },
+      { id: "new-draft", label: t("cmd_new_draft"), hint: "⌘N", run: () => void startNewConversationDraft(state.draftWorkspaceId) },
+      { id: "new-free", label: t("cmd_new_free"), hint: t("hint_free"), run: () => void startNewConversationDraft(null) },
+      { id: "open-ws", label: t("cmd_open_ws"), hint: t("hint_folder"), run: openWorkspaceModal },
+      { id: "go-chat", label: t("cmd_go_chat"), hint: t("hint_view"), run: () => switchView("chat") },
+      { id: "go-inbox", label: t("cmd_go_inbox"), hint: t("hint_view"), run: () => switchView("inbox") },
+      { id: "go-brain", label: t("cmd_go_brain"), hint: t("hint_view"), run: () => switchView("brain") },
+      { id: "go-crons", label: t("cmd_go_crons"), hint: t("hint_view"), run: () => switchView("crons") },
+      { id: "go-sentinel", label: t("cmd_go_sentinel"), hint: t("hint_view"), run: () => switchView("sentinel") },
+      { id: "go-media", label: t("cmd_go_media"), hint: t("hint_view"), run: () => switchView("media") },
+      { id: "go-browser", label: t("cmd_go_browser"), hint: t("hint_view"), run: () => switchView("browser") },
+      { id: "go-deck", label: t("cmd_go_deck"), hint: t("hint_telemetry"), run: () => switchView("deck") },
+      { id: "go-settings", label: t("cmd_go_settings"), hint: t("hint_settings"), run: () => switchView("settings") },
+      { id: "pair-qr", label: t("cmd_pair_qr"), hint: t("hint_ios"), run: () => void openQRModal() },
+      {
+        id: "toggle-theme",
+        label: state.theme === "dark" ? t("cmd_theme_light") : t("cmd_theme_dark"),
+        hint: t("hint_theme"),
+        run: toggleTheme,
+      },
+      { id: "toggle-left", label: t("cmd_toggle_left"), hint: "⌘B", run: () => { state.showLeft = !state.showLeft; render(); } },
+      { id: "toggle-right", label: t("cmd_toggle_right"), hint: "⌘J", run: () => { state.showRight = !state.showRight; render(); } },
     ];
     const wsItems = state.projects.map((p) => ({
       id: `ws:${p.id}`,
-      label: `Nouvelle conversation dans : ${p.name}`,
-      hint: "workspace",
+      label: t("cmd_new_in_ws", { name: p.name }),
+      hint: t("hint_workspace"),
       run: () => void startNewConversationDraft(p.id),
     }));
     const sessionItems = state.sessions.slice(0, 12).map((s) => ({
       id: `s:${s.id}`,
-      label: `Session : ${s.title}`,
-      hint: "ouvrir",
+      label: t("cmd_open_session", { title: s.title }),
+      hint: t("hint_open"),
       run: () => void selectSessionById(s.id),
     }));
     const q = state.paletteQuery.toLowerCase().trim();
@@ -558,11 +580,11 @@ function startMainApp() {
     return `
       <div class="palette-backdrop" id="palette-backdrop">
         <div class="palette-modal">
-          <input class="palette-input" id="palette-input" placeholder="Commande, workspace, vue ou conversation…" value="${escapeHtml(state.paletteQuery)}" autofocus />
+          <input class="palette-input" id="palette-input" placeholder="${escapeHtml(t("palette_placeholder"))}" value="${escapeHtml(state.paletteQuery)}" autofocus />
           <div class="palette-list">
             ${
               items.length === 0
-                ? `<div style="padding:12px;color:var(--text-dim);font-size:12.5px">Aucun résultat.</div>`
+                ? `<div style="padding:12px;color:var(--text-dim);font-size:12.5px">${escapeHtml(t("palette_empty"))}</div>`
                 : items
                     .map(
                       (c, idx) => `<button class="palette-item ${idx === 0 ? "selected" : ""}" data-palette-idx="${idx}">
@@ -584,20 +606,20 @@ function startMainApp() {
       <div class="palette-backdrop" id="qr-backdrop">
         <div class="palette-modal" style="width:380px;padding:18px;display:flex;flex-direction:column;gap:12px;align-items:center;text-align:center;">
           <div class="row between" style="width:100%">
-            <strong>Appairer MOX iPhone</strong>
-            <button class="btn sm" id="qr-close-btn">Fermer</button>
+            <strong>${escapeHtml(t("qr_modal_title"))}</strong>
+            <button class="btn sm" id="qr-close-btn">${escapeHtml(t("close"))}</button>
           </div>
           ${
             q
               ? `<div style="background:#fff;padding:12px;border-radius:12px;line-height:0;">${q.svg}</div>
                  <div style="font-family:var(--mono);font-size:11.5px;color:var(--text-muted);word-break:break-all;">${escapeHtml(q.base_url)}</div>
                  ${q.fallbacks.length ? `<div style="font-family:var(--mono);font-size:10.5px;color:var(--text-dim);word-break:break-all;">${escapeHtml(q.fallbacks.join(" · "))}</div>` : ""}
-                 <div style="font-size:11.5px;color:var(--text-dim)">Code à usage unique valide ${Math.round(q.expires_in / 60)} min</div>
+                 <div style="font-size:11.5px;color:var(--text-dim)">${escapeHtml(t("qr_valid_for", { min: Math.round(q.expires_in / 60) }))}</div>
                  <div class="row">
-                   <button class="btn sm" id="qr-regen-btn">Nouveau QR</button>
-                   <button class="btn sm danger" id="qr-revoke-btn">Révoquer jeton</button>
+                   <button class="btn sm" id="qr-regen-btn">${escapeHtml(t("qr_new_btn"))}</button>
+                   <button class="btn sm danger" id="qr-revoke-btn">${escapeHtml(t("qr_revoke_btn"))}</button>
                  </div>`
-              : `<div style="padding:28px;color:var(--text-muted)">Génération du QR…</div>`
+              : `<div style="padding:28px;color:var(--text-muted)">${escapeHtml(t("qr_generating"))}</div>`
           }
         </div>
       </div>
@@ -615,23 +637,23 @@ function startMainApp() {
       <div class="palette-backdrop" id="ws-modal-backdrop">
         <div class="palette-modal ws-modal">
           <div class="row between">
-            <strong>Ouvrir ou créer un Workspace</strong>
-            <button class="btn sm" id="ws-modal-close">Fermer</button>
+            <strong>${escapeHtml(t("ws_modal_title"))}</strong>
+            <button class="btn sm" id="ws-modal-close">${escapeHtml(t("close"))}</button>
           </div>
 
           <div class="ws-modal-block">
-            <div class="ws-modal-label">Créer un nouveau projet dans <span style="font-family:var(--mono)">${escapeHtml(rootLabel)}</span></div>
+            <div class="ws-modal-label">${escapeHtml(t("ws_modal_create_label"))} <span style="font-family:var(--mono)">${escapeHtml(rootLabel)}</span></div>
             <div class="row">
-              <input class="input" id="ws-create-name" placeholder="Nom du projet (ex. MonAppRust)" value="${escapeHtml(state.wsModalNewName)}" autofocus />
-              <button class="btn primary" id="ws-create-submit">Créer & ouvrir</button>
+              <input class="input" id="ws-create-name" placeholder="${escapeHtml(t("ws_modal_name_placeholder"))}" value="${escapeHtml(state.wsModalNewName)}" autofocus />
+              <button class="btn primary" id="ws-create-submit">${escapeHtml(t("ws_modal_create_submit"))}</button>
             </div>
           </div>
 
           <div class="ws-modal-block">
             <div class="row between">
-              <span class="ws-modal-label">Ouvrir un dossier existant (${state.availableFolders.length})</span>
+              <span class="ws-modal-label">${escapeHtml(t("ws_modal_existing_label", { count: state.availableFolders.length }))}</span>
             </div>
-            <input class="input" id="ws-folder-filter" placeholder="Filtrer les dossiers de Projets-IA…" value="${escapeHtml(state.wsModalFilter)}" />
+            <input class="input" id="ws-folder-filter" placeholder="${escapeHtml(t("ws_modal_filter_placeholder"))}" value="${escapeHtml(state.wsModalFilter)}" />
             <div class="ws-folder-list" id="ws-folder-list">
               ${
                 folders.length > 0
@@ -639,18 +661,60 @@ function startMainApp() {
                       .map(
                         (f) => `<button class="ws-folder-item" data-open-folder="${escapeHtml(f.path)}">
                           <span class="row" style="min-width:0;flex:1">${ICONS.folder}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.name)}</span></span>
-                          <span class="kbd">${f.isGitRepo ? "git" : `${f.fileCount} fich.`}</span>
+                          <span class="kbd">${escapeHtml(f.isGitRepo ? t("insp_git") : t("ws_modal_files_short", { count: f.fileCount }))}</span>
                         </button>`
                       )
                       .join("")
-                  : `<div style="padding:12px;color:var(--text-dim);font-size:12px">Aucun dossier disponible correspondant.</div>`
+                  : `<div style="padding:12px;color:var(--text-dim);font-size:12px">${escapeHtml(t("ws_modal_no_folder"))}</div>`
               }
             </div>
           </div>
 
           <div class="row between" style="padding-top:8px;border-top:1px solid var(--border)">
-            <span class="metric-sub">Ou choisis n'importe quel dossier sur ton Mac :</span>
-            <button class="btn sm" id="ws-pick-mac-btn">Parcourir le Mac…</button>
+            <span class="metric-sub">${escapeHtml(t("ws_modal_browse_hint"))}</span>
+            <button class="btn sm" id="ws-pick-mac-btn">${escapeHtml(t("ws_modal_browse_btn"))}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCronModal(): string {
+    const isEdit = Boolean(state.cronEditingId);
+    return `
+      <div class="palette-backdrop" id="cron-modal-backdrop">
+        <div class="palette-modal" id="cron-modal">
+          <div class="row between">
+            <strong>${escapeHtml(isEdit ? t("cron_modal_edit_title") : t("cron_modal_new_title"))}</strong>
+            <button type="button" class="btn sm" id="cron-modal-close">${escapeHtml(t("close"))}</button>
+          </div>
+          <div class="modal-field">
+            <label class="modal-label" for="cron-form-name">${escapeHtml(t("cron_field_name"))}</label>
+            <input class="input" id="cron-form-name" placeholder="${escapeHtml(t("cron_field_name_placeholder"))}" value="${escapeHtml(state.cronFormName)}" autofocus />
+          </div>
+          <div class="modal-field">
+            <label class="modal-label" for="cron-form-schedule">${escapeHtml(t("cron_field_schedule"))}</label>
+            <input class="input" id="cron-form-schedule" placeholder="${escapeHtml(t("cron_field_schedule_placeholder"))}" value="${escapeHtml(state.cronFormSchedule)}" />
+          </div>
+          <div class="modal-field">
+            <label class="modal-label" for="cron-form-desc">${escapeHtml(t("cron_field_desc"))}</label>
+            <input class="input" id="cron-form-desc" placeholder="${escapeHtml(t("cron_field_desc_placeholder"))}" value="${escapeHtml(state.cronFormDesc)}" />
+          </div>
+          <div class="modal-field">
+            <label class="modal-label" for="cron-form-script">${escapeHtml(t("cron_field_script"))}</label>
+            <input class="input" id="cron-form-script" placeholder="${escapeHtml(t("cron_field_script_placeholder"))}" value="${escapeHtml(state.cronFormScript)}" />
+          </div>
+          <div class="modal-field">
+            <label class="modal-label" for="cron-form-prompt">${escapeHtml(t("cron_field_prompt"))}</label>
+            <textarea class="textarea-field" id="cron-form-prompt" rows="3" placeholder="${escapeHtml(t("cron_field_prompt_placeholder"))}">${escapeHtml(state.cronFormPrompt)}</textarea>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="cron-form-enabled" ${state.cronFormEnabled ? "checked" : ""} />
+            <span>${escapeHtml(isEdit ? t("cron_field_enabled") : t("cron_field_enabled_create"))}</span>
+          </label>
+          <div class="row" style="justify-content:flex-end;margin-top:4px">
+            <button type="button" class="btn sm" id="cron-form-cancel">${escapeHtml(t("cancel"))}</button>
+            <button type="button" class="btn sm primary" id="cron-form-save">${escapeHtml(isEdit ? t("save") : t("create"))}</button>
           </div>
         </div>
       </div>
@@ -659,12 +723,36 @@ function startMainApp() {
 
   function openWorkspaceModal() {
     state.wsMenuOpenId = null;
+    state.chat.openDropdown = null;
     state.wsModalOpen = true;
     state.wsModalNewName = "";
     state.wsModalFilter = "";
     void refreshProjects().then(() => render());
     render();
     document.getElementById("ws-create-name")?.focus();
+  }
+
+  function openCronModal(job?: CronJobDTO) {
+    state.cronModalOpen = true;
+    if (job) {
+      state.cronEditingId = job.id;
+      state.cronFormName = job.name;
+      state.cronFormSchedule = job.schedule;
+      state.cronFormDesc = job.description || "";
+      state.cronFormScript = job.script || "";
+      state.cronFormPrompt = job.prompt || "";
+      state.cronFormEnabled = job.enabled;
+    } else {
+      state.cronEditingId = null;
+      state.cronFormName = "";
+      state.cronFormSchedule = "";
+      state.cronFormDesc = "";
+      state.cronFormScript = "";
+      state.cronFormPrompt = "";
+      state.cronFormEnabled = true;
+    }
+    render();
+    document.getElementById("cron-form-name")?.focus();
   }
 
   async function openQRModal() {
@@ -695,6 +783,7 @@ function startMainApp() {
   function switchView(v: ViewName) {
     state.view = v;
     state.wsMenuOpenId = null;
+    state.chat.openDropdown = null;
     render();
     if (v === "inbox") void refreshInbox();
     if (v === "brain") void refreshBrain();
@@ -719,6 +808,7 @@ function startMainApp() {
     state.chat.messages = [];
     state.chat.pendingApproval = null;
     state.chat.commentary = "";
+    state.chat.openDropdown = null;
     state.wsMenuOpenId = null;
     state.view = "chat";
     syncWorkspaceContext();
@@ -732,6 +822,7 @@ function startMainApp() {
     if (!sess) return;
     state.activeSession = sess;
     state.wsMenuOpenId = null;
+    state.chat.openDropdown = null;
     state.view = "chat";
     state.chat.pendingApproval = null;
     state.chat.commentary = "";
@@ -756,9 +847,9 @@ function startMainApp() {
     if (!text && !img) return;
 
     try {
-      let targetWs = getActiveWorkspace();
+      const targetWs = getActiveWorkspace();
       if (!state.activeSession) {
-        const title = (text || "Image jointe").replace(/\s+/g, " ").slice(0, 52);
+        const title = (text || t("chat_attached_image")).replace(/\s+/g, " ").slice(0, 52);
         const sysPrompt = targetWs
           ? `Workspace actif : « ${targetWs.name} ». Dossier de travail dédié : ${targetWs.path}. Place-toi dans ce dossier (cd "${targetWs.path}") pour toutes les commandes shell, créations, lectures ou modifications de fichiers de ce projet (sauf demande explicite contraire de l'utilisateur).`
           : undefined;
@@ -775,7 +866,7 @@ function startMainApp() {
       const userMsg: MessageDTO = {
         id: `u_${Date.now()}`,
         role: "user",
-        content: text || "Analyse cette image.",
+        content: text || t("chat_analyze_image"),
         reasoning: "",
         toolCalls: [],
         hasImage: Boolean(img),
@@ -793,6 +884,7 @@ function startMainApp() {
       state.chat.draftText = "";
       state.chat.attachedImageDataUrl = null;
       state.chat.attachedFileName = null;
+      state.chat.openDropdown = null;
       state.chat.isStreaming = true;
       state.chat.streamingStartedAt = Date.now();
       state.chat.commentary = "";
@@ -838,6 +930,7 @@ function startMainApp() {
 
   function handleRunEvent(runId: string, evt: RunEventPayload) {
     if (state.activeRunId && runId !== state.activeRunId) return;
+    state.lastRunEventAt = Date.now();
     let last = state.chat.messages[state.chat.messages.length - 1];
     if (!last || last.role !== "assistant") {
       last = { id: `a_${Date.now()}`, role: "assistant", content: "", reasoning: "", toolCalls: [], hasImage: false };
@@ -856,7 +949,7 @@ function startMainApp() {
         state.chat.commentary = evt.text;
         break;
       case "tool_started": {
-        const existing = last.toolCalls.find((t) => t.id === evt.id && evt.id);
+        const existing = last.toolCalls.find((tc) => tc.id === evt.id && evt.id);
         if (existing) {
           if (evt.preview) existing.resultPreview = (existing.resultPreview + evt.preview).slice(0, 900);
           if (evt.args_preview) existing.argsPreview = evt.args_preview;
@@ -872,7 +965,7 @@ function startMainApp() {
         break;
       }
       case "tool_completed": {
-        const tc = last.toolCalls.find((t) => (evt.id && t.id === evt.id) || t.name === evt.name);
+        const tc = last.toolCalls.find((item) => (evt.id && item.id === evt.id) || item.name === evt.name);
         if (tc) {
           tc.status = "completed";
           if (evt.preview) tc.resultPreview = evt.preview;
@@ -880,7 +973,7 @@ function startMainApp() {
         break;
       }
       case "tool_failed": {
-        const tc = last.toolCalls.find((t) => (evt.id && t.id === evt.id) || t.name === evt.name);
+        const tc = last.toolCalls.find((item) => (evt.id && item.id === evt.id) || item.name === evt.name);
         if (tc) {
           tc.status = "failed";
           if (evt.preview) tc.resultPreview = evt.preview;
@@ -899,7 +992,8 @@ function startMainApp() {
       case "approval_responded":
         state.chat.pendingApproval = null;
         break;
-      case "run_completed":
+      case "run_completed": {
+        const finishedSid = state.activeRunSessionId || state.activeSession?.id || evt.session_id || null;
         if (evt.final_response && !last.content.trim()) last.content = evt.final_response;
         state.chat.isStreaming = false;
         state.chat.streamingStartedAt = null;
@@ -908,14 +1002,28 @@ function startMainApp() {
         state.activeRunSessionId = null;
         void refreshSessions();
         void refreshActiveProjectFiles();
+        if (finishedSid && state.activeSession?.id === finishedSid) {
+          void fetchSessionMessages(finishedSid, state.chat.activeProfile)
+            .then((msgs) => {
+              if (!state.chat.isStreaming && state.activeSession?.id === finishedSid && msgs.length > 0) {
+                state.chat.messages = msgs;
+                if (state.view === "chat") {
+                  render();
+                  scrollChatToBottom();
+                }
+              }
+            })
+            .catch(() => {});
+        }
         break;
+      }
       case "run_failed":
         state.chat.isStreaming = false;
         state.chat.streamingStartedAt = null;
         state.chat.commentary = "";
         state.activeRunId = null;
         state.activeRunSessionId = null;
-        showToast(evt.message || "Erreur pendant le run", true);
+        showToast(evt.message || t("err_run_failed"), true);
         break;
       case "run_cancelled":
         state.chat.isStreaming = false;
@@ -991,11 +1099,18 @@ function startMainApp() {
 
   async function refreshBrain() {
     try {
+      const kindParam =
+        state.panels.brainKind && state.panels.brainKind !== "all"
+          ? `&kind=${encodeURIComponent(state.panels.brainKind)}`
+          : "";
+      const queryParam = state.panels.brainQuery
+        ? `&q=${encodeURIComponent(state.panels.brainQuery)}`
+        : "";
       const [stats, mems] = await Promise.all([
         apiRequest<BrainStatsDTO>("GET", "/api/brain/stats"),
         apiRequest<BrainMemoryDTO[]>(
           "GET",
-          `/api/brain/memories?limit=100${state.panels.brainQuery ? `&q=${encodeURIComponent(state.panels.brainQuery)}` : ""}`
+          `/api/brain/memories?limit=100${kindParam}${queryParam}`
         ),
       ]);
       state.panels.brainStats = stats;
@@ -1103,7 +1218,7 @@ function startMainApp() {
           await closeWorkspace(id);
           if (state.draftWorkspaceId === id) state.draftWorkspaceId = null;
           await refreshProjects();
-          showToast("Workspace fermé (dossier intact sur disque)");
+          showToast(t("toast_ws_closed"));
           render();
         } catch (e: any) {
           showToast(String(e), true);
@@ -1186,12 +1301,12 @@ function startMainApp() {
     wsNameInp?.addEventListener("input", () => (state.wsModalNewName = wsNameInp.value));
     const submitCreateWs = async () => {
       const name = state.wsModalNewName.trim();
-      if (!name) return showToast("Entre un nom de projet", true);
+      if (!name) return showToast(t("toast_enter_project_name"), true);
       try {
         const res = await createProject(name);
         state.wsModalOpen = false;
         await refreshProjects();
-        showToast(`Workspace créé : ${res.project.name}`);
+        showToast(t("toast_ws_created", { name: res.project.name }));
         await startNewConversationDraft(res.project.id);
       } catch (e: any) {
         showToast(String(e), true);
@@ -1201,6 +1316,22 @@ function startMainApp() {
     wsNameInp?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") void submitCreateWs();
     });
+    const bindOpenFolderButtons = () => {
+      document.querySelectorAll<HTMLElement>("[data-open-folder]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await openExistingFolder(btn.dataset.openFolder!);
+            state.wsModalOpen = false;
+            await refreshProjects();
+            showToast(t("toast_ws_opened", { name: res.project.name }));
+            await startNewConversationDraft(res.project.id);
+          } catch (e: any) {
+            showToast(String(e), true);
+          }
+        });
+      });
+    };
+    bindOpenFolderButtons();
     const wsFilterInp = document.getElementById("ws-folder-filter") as HTMLInputElement | null;
     wsFilterInp?.addEventListener("input", () => {
       state.wsModalFilter = wsFilterInp.value;
@@ -1216,38 +1347,97 @@ function startMainApp() {
               .map(
                 (f) => `<button class="ws-folder-item" data-open-folder="${escapeHtml(f.path)}">
                   <span class="row" style="min-width:0;flex:1">${ICONS.folder}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.name)}</span></span>
-                  <span class="kbd">${f.isGitRepo ? "git" : `${f.fileCount} fich.`}</span>
+                  <span class="kbd">${escapeHtml(f.isGitRepo ? t("insp_git") : t("ws_modal_files_short", { count: f.fileCount }))}</span>
                 </button>`
               )
               .join("")
-          : `<div style="padding:12px;color:var(--text-dim);font-size:12px">Aucun dossier disponible correspondant.</div>`;
+          : `<div style="padding:12px;color:var(--text-dim);font-size:12px">${escapeHtml(t("ws_modal_no_folder"))}</div>`;
       bindOpenFolderButtons();
     });
-    const bindOpenFolderButtons = () => {
-      document.querySelectorAll<HTMLElement>("[data-open-folder]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          try {
-            const res = await openExistingFolder(btn.dataset.openFolder!);
-            state.wsModalOpen = false;
-            await refreshProjects();
-            showToast(`Workspace ouvert : ${res.project.name}`);
-            await startNewConversationDraft(res.project.id);
-          } catch (e: any) {
-            showToast(String(e), true);
-          }
-        });
-      });
-    };
-    bindOpenFolderButtons();
     document.getElementById("ws-pick-mac-btn")?.addEventListener("click", async () => {
       try {
-        const picked = await invoke<string | null>("pick_folder_dialog");
+        const picked = await invoke<string | null>("pick_folder_dialog", {
+          prompt: t("pick_folder_prompt"),
+        });
         if (!picked) return;
         const res = await openExistingFolder(picked);
         state.wsModalOpen = false;
         await refreshProjects();
-        showToast(`Workspace ouvert : ${res.project.name}`);
+        showToast(t("toast_ws_opened", { name: res.project.name }));
         await startNewConversationDraft(res.project.id);
+      } catch (e: any) {
+        showToast(String(e), true);
+      }
+    });
+
+    // Routine Create/Edit Modal (#cron-modal)
+    const closeCronModal = () => {
+      state.cronModalOpen = false;
+      state.cronEditingId = null;
+      render();
+    };
+    document.getElementById("cron-modal-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) closeCronModal();
+    });
+    document.getElementById("cron-modal-close")?.addEventListener("click", closeCronModal);
+    document.getElementById("cron-form-cancel")?.addEventListener("click", closeCronModal);
+    const cronNameInp = document.getElementById("cron-form-name") as HTMLInputElement | null;
+    const cronSchedInp = document.getElementById("cron-form-schedule") as HTMLInputElement | null;
+    const cronDescInp = document.getElementById("cron-form-desc") as HTMLInputElement | null;
+    const cronScriptInp = document.getElementById("cron-form-script") as HTMLInputElement | null;
+    const cronPromptInp = document.getElementById("cron-form-prompt") as HTMLTextAreaElement | null;
+    const cronEnabledInp = document.getElementById("cron-form-enabled") as HTMLInputElement | null;
+    cronNameInp?.addEventListener("input", () => (state.cronFormName = cronNameInp.value));
+    cronSchedInp?.addEventListener("input", () => (state.cronFormSchedule = cronSchedInp.value));
+    cronDescInp?.addEventListener("input", () => (state.cronFormDesc = cronDescInp.value));
+    cronScriptInp?.addEventListener("input", () => (state.cronFormScript = cronScriptInp.value));
+    cronPromptInp?.addEventListener("input", () => (state.cronFormPrompt = cronPromptInp.value));
+    cronEnabledInp?.addEventListener("change", () => (state.cronFormEnabled = cronEnabledInp.checked));
+
+    document.getElementById("cron-form-save")?.addEventListener("click", async () => {
+      const name = (cronNameInp?.value ?? state.cronFormName).trim();
+      const schedule = (cronSchedInp?.value ?? state.cronFormSchedule).trim();
+      const description = (cronDescInp?.value ?? state.cronFormDesc).trim();
+      const script = (cronScriptInp?.value ?? state.cronFormScript).trim();
+      const prompt = (cronPromptInp?.value ?? state.cronFormPrompt).trim();
+      const enabled = cronEnabledInp ? cronEnabledInp.checked : state.cronFormEnabled;
+
+      if (!name || !schedule) {
+        showToast(t("toast_cron_validation"), true);
+        return;
+      }
+      if (!script && !prompt) {
+        showToast(t("toast_cron_prompt_required"), true);
+        return;
+      }
+
+      try {
+        if (state.cronEditingId) {
+          await updateCron(state.cronEditingId, {
+            name,
+            schedule,
+            description,
+            prompt,
+            script,
+            enabled,
+          });
+          state.cronModalOpen = false;
+          state.cronEditingId = null;
+          showToast(t("toast_cron_updated"));
+        } else {
+          await createCron({
+            name,
+            schedule,
+            description,
+            prompt,
+            script,
+            enabled,
+          });
+          state.cronModalOpen = false;
+          state.cronEditingId = null;
+          showToast(t("toast_cron_created"));
+        }
+        await refreshCrons();
       } catch (e: any) {
         showToast(String(e), true);
       }
@@ -1262,7 +1452,7 @@ function startMainApp() {
     document.getElementById("qr-revoke-btn")?.addEventListener("click", async () => {
       try {
         const msg = await invoke<string>("revoke_companion_token");
-        showToast(msg);
+        showToast(translateBackendToast(msg));
         void openQRModal();
       } catch (e: any) {
         showToast(String(e), true);
@@ -1316,19 +1506,71 @@ function startMainApp() {
     document.getElementById("send-btn")?.addEventListener("click", () => void sendMessage());
     document.getElementById("stop-btn")?.addEventListener("click", () => void stopActiveRun());
 
-    document.getElementById("composer-workspace-select")?.addEventListener("change", async (e) => {
-      const val = (e.target as HTMLSelectElement).value;
-      if (val === "__new__") {
-        (e.target as HTMLSelectElement).value = state.draftWorkspaceId || "";
-        openWorkspaceModal();
-        return;
-      }
-      state.draftWorkspaceId = val || null;
-      syncWorkspaceContext();
-      await refreshActiveProjectFiles();
-      render();
-      document.getElementById("composer-input")?.focus();
+    // Custom Composer Dropdowns (.mox-dd)
+    document.querySelectorAll<HTMLElement>("[data-dd-trigger]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.ddTrigger as ComposerDropdown;
+        state.chat.openDropdown = state.chat.openDropdown === key ? null : key;
+        syncComposerDropdownDom();
+      });
     });
+
+    document.querySelectorAll<HTMLElement>("[data-dd-effort]").forEach((item) => {
+      item.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const val = item.dataset.ddEffort || "low";
+        state.chat.reasoningEffort = val;
+        localStorage.setItem("mox_effort", val);
+        state.chat.openDropdown = null;
+        const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+        const selStart = ta?.selectionStart ?? null;
+        const selEnd = ta?.selectionEnd ?? null;
+        const wasFocused = ta === document.activeElement;
+        render();
+        if (wasFocused) {
+          const nextTa = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+          if (nextTa) {
+            nextTa.focus();
+            if (selStart !== null && selEnd !== null) nextTa.setSelectionRange(selStart, selEnd);
+          }
+        }
+      });
+    });
+
+    document.querySelectorAll<HTMLElement>("[data-dd-profile]").forEach((item) => {
+      item.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const val = item.dataset.ddProfile || "default";
+        state.chat.activeProfile = val;
+        localStorage.setItem("mox_profile", val);
+        state.chat.openDropdown = null;
+        state.activeSession = null;
+        state.chat.messages = [];
+        await refreshSessions();
+        render();
+        document.getElementById("composer-input")?.focus();
+      });
+    });
+
+    document.querySelectorAll<HTMLElement>("[data-dd-workspace]").forEach((item) => {
+      item.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const val = item.dataset.ddWorkspace ?? "";
+        state.chat.openDropdown = null;
+        if (val === "__new__") {
+          syncComposerDropdownDom();
+          openWorkspaceModal();
+          return;
+        }
+        state.draftWorkspaceId = val || null;
+        syncWorkspaceContext();
+        await refreshActiveProjectFiles();
+        render();
+        document.getElementById("composer-input")?.focus();
+      });
+    });
+
     document.getElementById("composer-ws-open")?.addEventListener("click", () => {
       const ws = getActiveWorkspace();
       if (ws) void invoke("open_in_finder", { path: ws.path });
@@ -1343,7 +1585,7 @@ function startMainApp() {
           state.chat.steerText = "";
           steerInput.value = "";
           await steerChatRun(state.activeRunId, msg, state.chat.activeProfile).catch((err) => showToast(String(err), true));
-          showToast("Consigne envoyée");
+          showToast(t("toast_steer_sent"));
         }
       });
     }
@@ -1353,20 +1595,7 @@ function startMainApp() {
       state.chat.steerText = "";
       render();
       await steerChatRun(state.activeRunId, msg, state.chat.activeProfile).catch((err) => showToast(String(err), true));
-      showToast("Consigne envoyée");
-    });
-
-    document.getElementById("effort-select")?.addEventListener("change", (e) => {
-      state.chat.reasoningEffort = (e.target as HTMLSelectElement).value;
-      localStorage.setItem("mox_effort", state.chat.reasoningEffort);
-    });
-    document.getElementById("profile-select")?.addEventListener("change", async (e) => {
-      state.chat.activeProfile = (e.target as HTMLSelectElement).value;
-      localStorage.setItem("mox_profile", state.chat.activeProfile);
-      state.activeSession = null;
-      state.chat.messages = [];
-      await refreshSessions();
-      render();
+      showToast(t("toast_steer_sent"));
     });
 
     const fileInput = document.getElementById("attach-file-input") as HTMLInputElement | null;
@@ -1385,8 +1614,11 @@ function startMainApp() {
           const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
           try {
             const uploaded = await apiRequest<ArtifactDTO>("POST", "/api/artifacts/upload", { filename: file.name, base64Data: b64 });
-            state.chat.draftText = `${state.chat.draftText ? state.chat.draftText + "\n" : ""}Analyse le fichier ${uploaded.name}`;
-            showToast(`Importé : ${uploaded.name}`);
+            const promptLine = getLang() === "en"
+              ? `Analyze the file ${uploaded.name}`
+              : `Analyse le fichier ${uploaded.name}`;
+            state.chat.draftText = `${state.chat.draftText ? state.chat.draftText + "\n" : ""}${promptLine}`;
+            showToast(t("toast_file_uploaded", { name: uploaded.name }));
             void refreshArtifacts();
             render();
           } catch (err: any) {
@@ -1433,16 +1665,23 @@ function startMainApp() {
       el.addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(decodeURIComponent(escape(atob(el.dataset.copyB64!))));
-          showToast("Code copié");
+          showToast(t("toast_code_copied"));
         } catch {
-          showToast("Copie impossible", true);
+          showToast(t("toast_copy_failed"), true);
         }
       });
     });
     document.querySelectorAll<HTMLElement>("[data-copy-msg]").forEach((el) => {
       el.addEventListener("click", async () => {
         const msg = state.chat.messages.find((m) => m.id === el.dataset.copyMsg);
-        if (msg) { await navigator.clipboard.writeText(msg.content); showToast("Réponse copiée"); }
+        if (msg) {
+          try {
+            await navigator.clipboard.writeText(msg.content);
+            showToast(t("toast_reply_copied"));
+          } catch {
+            showToast(t("toast_copy_failed"), true);
+          }
+        }
       });
     });
     document.querySelectorAll<HTMLElement>("[data-save-brain]").forEach((el) => {
@@ -1457,7 +1696,7 @@ function startMainApp() {
             tags: "mox,desktop",
             importance: 6,
           });
-          showToast(res.message || "Mémorisé");
+          showToast(res.message ? translateBackendToast(res.message) : t("toast_remembered"));
         } catch (err: any) {
           showToast(String(err), true);
         }
@@ -1489,7 +1728,7 @@ function startMainApp() {
         const n = state.panels.notifications.find((x) => x.id === id);
         if (!n) return;
         await apiRequest("PATCH", `/api/notifications/${id}`, { status: "read" }).catch(() => {});
-        state.chat.draftText = `À propos de "${n.title}" (${n.message}) : `;
+        state.chat.draftText = t("inbox_reply_prefix", { title: n.title, message: n.message });
         await startNewConversationDraft(null);
       });
     });
@@ -1501,16 +1740,23 @@ function startMainApp() {
     });
 
     // Brain
+    document.querySelectorAll<HTMLElement>("[data-brain-kind]").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.panels.brainKind = el.dataset.brainKind || "all";
+        void refreshBrain();
+      });
+    });
     const bs = document.getElementById("brain-search") as HTMLInputElement | null;
     bs?.addEventListener("input", () => (state.panels.brainQuery = bs.value));
     bs?.addEventListener("keydown", (e) => { if (e.key === "Enter") void refreshBrain(); });
     document.getElementById("brain-search-btn")?.addEventListener("click", () => void refreshBrain());
     document.getElementById("brain-add-btn")?.addEventListener("click", async () => {
+      const kind = (document.getElementById("brain-new-kind") as HTMLSelectElement)?.value || "fact";
       const subj = (document.getElementById("brain-new-subject") as HTMLInputElement)?.value.trim() || "Note MOX";
       const content = (document.getElementById("brain-new-content") as HTMLInputElement)?.value.trim();
       if (!content) return;
-      await apiRequest("POST", "/api/brain/memories", { kind: "fact", subject: subj, content, tags: "mox", importance: 6 });
-      showToast("Souvenir enregistré");
+      await apiRequest("POST", "/api/brain/memories", { kind, subject: subj, content, tags: "mox", importance: 6 });
+      showToast(t("toast_memory_saved"));
       void refreshBrain();
     });
     document.querySelectorAll<HTMLElement>("[data-brain-del]").forEach((el) => {
@@ -1520,54 +1766,79 @@ function startMainApp() {
       });
     });
     document.getElementById("brain-forget-topic")?.addEventListener("click", async () => {
-      const topic = window.prompt("Quel sujet oublier ?");
+      const topic = window.prompt(t("prompt_forget_topic"));
       if (!topic?.trim()) return;
       const res = await apiRequest<{ message: string }>("POST", "/api/brain/forget-topic", { query: topic.trim() });
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
       void refreshBrain();
     });
     document.getElementById("brain-export")?.addEventListener("click", async () => {
       try {
         const data = await apiGetBinaryBase64("/api/brain/export");
-        const path = await saveBase64File("mox-cerveau-export.md", data);
-        showToast(`Exporté : ${path}`);
+        const fname = getLang() === "en" ? "mox-brain-export.md" : "mox-cerveau-export.md";
+        const path = await saveBase64File(fname, data);
+        showToast(t("toast_exported", { path }));
       } catch (e: any) {
         showToast(String(e), true);
       }
     });
 
     // Crons
+    document.getElementById("cron-new-btn")?.addEventListener("click", () => openCronModal());
     document.getElementById("crons-refresh")?.addEventListener("click", () => void refreshCrons());
+    document.querySelectorAll<HTMLElement>("[data-cron-edit]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const job = state.panels.crons.find((c) => c.id === el.dataset.cronEdit);
+        if (job) openCronModal(job);
+      });
+    });
     document.querySelectorAll<HTMLElement>("[data-cron-toggle]").forEach((el) => {
       el.addEventListener("click", async () => {
-        await apiRequest("POST", `/api/crons/${encodeURIComponent(el.dataset.cronToggle!)}/toggle`, { enabled: el.dataset.cronEnabled === "1" });
+        const enabled = el.dataset.cronEnabled === "1";
+        await apiRequest("POST", `/api/crons/${encodeURIComponent(el.dataset.cronToggle!)}/toggle`, { enabled });
+        showToast(enabled ? t("toast_cron_toggled_on") : t("toast_cron_toggled_off"));
         void refreshCrons();
       });
     });
     document.querySelectorAll<HTMLElement>("[data-cron-run]").forEach((el) => {
       el.addEventListener("click", async () => {
         const res = await apiRequest<{ message: string }>("POST", `/api/crons/${encodeURIComponent(el.dataset.cronRun!)}/run`, {});
-        showToast(res.message || "Routine lancée");
+        showToast(res.message ? translateBackendToast(res.message) : t("toast_cron_started"));
       });
     });
     document.querySelectorAll<HTMLElement>("[data-cron-del]").forEach((el) => {
       el.addEventListener("click", async () => {
         await apiRequest("DELETE", `/api/crons/${encodeURIComponent(el.dataset.cronDel!)}`);
+        showToast(t("toast_cron_deleted"));
         void refreshCrons();
       });
     });
 
     // Sentinel
     document.getElementById("sentinel-refresh")?.addEventListener("click", () => void refreshSentinel());
-    document.querySelectorAll<HTMLSelectElement>("[data-sentinel-pattern]").forEach((sel) => {
+    document.querySelectorAll<HTMLSelectElement>("[data-sentinel-policy]").forEach((sel) => {
       sel.addEventListener("change", async () => {
-        await apiRequest("POST", "/api/sentinel/rules", {
-          toolPattern: sel.dataset.sentinelPattern,
-          accessLevel: sel.dataset.sentinelLevel,
-          policy: sel.value,
-          note: sel.dataset.sentinelNote || "",
-        });
-        showToast("Règle Sentinel mise à jour");
+        const polVal = String(sel.value || "ask").trim().toLowerCase();
+        sel.classList.remove("auto", "ask", "deny", "policy-auto", "policy-ask", "policy-deny");
+        if (polVal === "auto") sel.classList.add("auto", "policy-auto");
+        else if (polVal === "deny") sel.classList.add("deny", "policy-deny");
+        else sel.classList.add("ask", "policy-ask");
+        sel.dataset.sentinelPolicy = polVal;
+
+        const rule = state.panels.sentinelRules.find((r) => r.toolPattern === sel.dataset.sentinelPattern);
+        if (rule) rule.policy = polVal;
+
+        try {
+          await apiRequest("POST", "/api/sentinel/rules", {
+            toolPattern: sel.dataset.sentinelPattern,
+            accessLevel: sel.dataset.sentinelLevel,
+            policy: polVal,
+            note: sel.dataset.sentinelNote || "",
+          });
+          showToast(t("toast_sentinel_updated"));
+        } catch (e: any) {
+          showToast(String(e), true);
+        }
       });
     });
 
@@ -1597,7 +1868,7 @@ function startMainApp() {
     document.getElementById("media-generate-btn")?.addEventListener("click", async () => {
       if (!state.panels.mediaPrompt.trim()) return;
       state.panels.mediaBusy = true;
-      state.panels.mediaResultMessage = "Génération locale en cours…";
+      state.panels.mediaResultMessage = t("media_status_generating");
       render();
       try {
         const res = await apiRequest<MediaGenerateResponse>("POST", "/api/media/generate", {
@@ -1612,7 +1883,7 @@ function startMainApp() {
         state.panels.mediaResultMessage = res.message;
         if (res.imageBase64) state.panels.mediaResultB64 = res.imageBase64;
         else if (res.artifact?.name) state.panels.mediaResultB64 = await apiGetBinaryBase64(`/api/artifacts/file/${encodeURIComponent(res.artifact.name)}`);
-        if (!res.ok) showToast(res.message, true);
+        if (!res.ok) showToast(translateMediaResult(res.message), true);
       } catch (e: any) {
         showToast(String(e), true);
         state.panels.mediaResultMessage = String(e);
@@ -1624,11 +1895,11 @@ function startMainApp() {
     document.getElementById("media-save-btn")?.addEventListener("click", async () => {
       if (!state.panels.mediaResultB64) return;
       const path = await saveBase64File(`mox_studio_${Date.now()}.png`, state.panels.mediaResultB64);
-      showToast(`Enregistré : ${path}`);
+      showToast(t("toast_saved_path", { path }));
     });
     document.getElementById("media-restore-llm")?.addEventListener("click", async () => {
       const res = await apiRequest<{ message: string }>("POST", "/api/media/restore-llm", {});
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
       void refreshMedia();
     });
 
@@ -1653,13 +1924,13 @@ function startMainApp() {
       void refreshBrowser();
     });
 
-    // Deck & Énergie
+    // Deck & Energy
     document.getElementById("de-refresh")?.addEventListener("click", () => void refreshDeckFull().then(() => render()));
     document.querySelectorAll<HTMLElement>("[data-de-mode]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         try {
           const res = await setPowerMode(btn.dataset.deMode as "auto" | "eco" | "perf");
-          showToast(res.message);
+          showToast(translateBackendToast(res.message));
           await refreshDeckFull();
           render();
         } catch (e: any) {
@@ -1674,7 +1945,7 @@ function startMainApp() {
     });
     manualSlider?.addEventListener("change", async () => {
       const res = await apiRequest<{ message: string }>("POST", "/api/deck/gpu-share", { percent: Number(manualSlider.value) });
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
       await refreshDeckFull();
       render();
     });
@@ -1695,7 +1966,7 @@ function startMainApp() {
       updated.autoUnloadEnabled = Boolean((document.getElementById("de-auto-unload") as HTMLInputElement)?.checked);
       try {
         const res = await savePowerPolicy(updated);
-        showToast(res.message);
+        showToast(translateBackendToast(res.message));
         await refreshDeckFull();
         render();
       } catch (e: any) {
@@ -1704,39 +1975,39 @@ function startMainApp() {
     });
     document.getElementById("de-policy-reset")?.addEventListener("click", async () => {
       const res = await resetPowerPolicy();
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
       await refreshDeckFull();
       render();
     });
     document.getElementById("de-discord-batt")?.addEventListener("change", async (e) => {
       const res = await setDiscordBattery((e.target as HTMLInputElement).checked);
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
       await refreshDeckFull();
     });
     document.getElementById("de-eco-forced")?.addEventListener("change", async (e) => {
       const res = await setEcoMode((e.target as HTMLInputElement).checked);
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
       await refreshDeckFull();
     });
     document.getElementById("de-splash-unload")?.addEventListener("click", async () => {
       const res = await apiRequest<{ message: string }>("POST", "/api/deck/splash/unload", {});
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
       await refreshDeckFull();
       render();
     });
     document.getElementById("de-splash-restart")?.addEventListener("click", async () => {
       const res = await apiRequest<{ message: string }>("POST", "/api/deck/splash/restart", {});
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
     });
     document.getElementById("de-gw-toggle")?.addEventListener("click", async () => {
       const res = await apiRequest<{ message: string }>("POST", "/api/deck/gateway/toggle", {});
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
       await refreshDeckFull();
       render();
     });
     document.getElementById("de-gw-restart")?.addEventListener("click", async () => {
       const res = await apiRequest<{ message: string }>("POST", "/api/deck/gateway/restart", {});
-      showToast(res.message);
+      showToast(translateBackendToast(res.message));
     });
     document.getElementById("de-open-logs")?.addEventListener("click", () => void invoke("open_logs_dir"));
     document.getElementById("de-run-doctor")?.addEventListener("click", () => void invoke("run_hermes_doctor"));
@@ -1748,7 +2019,7 @@ function startMainApp() {
     document.getElementById("set-launch-login")?.addEventListener("change", async (e) => {
       try {
         const res = await setLaunchAtLogin((e.target as HTMLInputElement).checked);
-        showToast(res.message);
+        showToast(translateBackendToast(res.message));
         await refreshDeckFull();
         render();
       } catch (err: any) {
@@ -1772,10 +2043,19 @@ function startMainApp() {
         render();
       });
     });
+    document.querySelectorAll<HTMLElement>("[data-set-lang]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const lang = (btn.dataset.setLang === "en" ? "en" : "fr") as Lang;
+        setLang(lang);
+        await invoke("notify_lang_changed", { lang }).catch(() => {});
+        renderAppShell();
+        showToast(t("toast_lang_updated"));
+      });
+    });
     document.getElementById("set-effort")?.addEventListener("change", (e) => {
       state.chat.reasoningEffort = (e.target as HTMLSelectElement).value;
       localStorage.setItem("mox_effort", state.chat.reasoningEffort);
-      showToast("Effort de réflexion mis à jour");
+      showToast(t("toast_effort_updated"));
     });
     document.getElementById("set-profile")?.addEventListener("change", async (e) => {
       state.chat.activeProfile = (e.target as HTMLSelectElement).value;
@@ -1783,7 +2063,7 @@ function startMainApp() {
       state.activeSession = null;
       state.chat.messages = [];
       await refreshSessions();
-      showToast(`Profil actif : ${state.chat.activeProfile}`);
+      showToast(t("toast_profile_active", { profile: state.chat.activeProfile }));
       render();
     });
     document.getElementById("set-open-projects-root")?.addEventListener("click", () => {
@@ -1795,7 +2075,7 @@ function startMainApp() {
       try {
         await setProjectsRoot(val);
         await refreshProjects();
-        showToast("Dossier racine Projets IA enregistré");
+        showToast(t("toast_projects_root_saved"));
         render();
       } catch (e: any) {
         showToast(String(e), true);
@@ -1812,7 +2092,7 @@ function startMainApp() {
           splashLaunchAgent: (document.getElementById("set-splash-agent") as HTMLInputElement)?.value.trim() || "",
           webAppUrl: (document.getElementById("set-webapp-url") as HTMLInputElement)?.value.trim() || "",
         });
-        showToast(res.message);
+        showToast(translateBackendToast(res.message));
         await refreshDeckFull();
         render();
       } catch (e: any) {
@@ -1821,7 +2101,14 @@ function startMainApp() {
     });
     document.getElementById("set-copy-url")?.addEventListener("click", async () => {
       const urls = state.deckFull?.companionUrls ?? [];
-      if (urls[0]) { await navigator.clipboard.writeText(urls[0]); showToast("URL copiée"); }
+      if (urls[0]) {
+        try {
+          await navigator.clipboard.writeText(urls[0]);
+          showToast(t("toast_url_copied"));
+        } catch {
+          showToast(t("toast_copy_failed"), true);
+        }
+      }
     });
     document.getElementById("set-gen-qr")?.addEventListener("click", async () => {
       try { state.qrData = await invoke("get_pairing_qr"); render(); } catch (e: any) { showToast(String(e), true); }
@@ -1829,7 +2116,7 @@ function startMainApp() {
     document.getElementById("set-revoke-token")?.addEventListener("click", async () => {
       const msg = await invoke<string>("revoke_companion_token");
       state.qrData = null;
-      showToast(msg);
+      showToast(translateBackendToast(msg));
       render();
     });
   }
@@ -1857,13 +2144,25 @@ function startMainApp() {
         try {
           const b64 = await apiGetBinaryBase64(`/api/artifacts/file/${encodeURIComponent(name)}`);
           const path = await saveBase64File(name, b64);
-          showToast(`Téléchargé : ${path}`);
+          showToast(t("toast_downloaded_path", { path }));
         } catch (e: any) {
           showToast(String(e), true);
         }
       });
     });
   }
+
+  document.addEventListener("click", (e) => {
+    const target = e.target as HTMLElement | null;
+    if (state.chat.openDropdown && !target?.closest(".mox-dd")) {
+      state.chat.openDropdown = null;
+      syncComposerDropdownDom();
+    }
+    if (state.wsMenuOpenId && !target?.closest(".ws-group")) {
+      state.wsMenuOpenId = null;
+      updateSidebarConvListOnly();
+    }
+  });
 
   window.addEventListener("keydown", (e) => {
     const mod = e.metaKey || e.ctrlKey;
@@ -1886,9 +2185,16 @@ function startMainApp() {
       state.userClosedRight = !state.showRight;
       render();
     } else if (e.key === "Escape") {
-      if (state.wsMenuOpenId) {
+      if (state.chat.openDropdown) {
+        state.chat.openDropdown = null;
+        syncComposerDropdownDom();
+      } else if (state.wsMenuOpenId) {
         state.wsMenuOpenId = null;
         updateSidebarConvListOnly();
+      } else if (state.cronModalOpen) {
+        state.cronModalOpen = false;
+        state.cronEditingId = null;
+        render();
       } else if (state.wsModalOpen) {
         state.wsModalOpen = false;
         render();
@@ -1912,13 +2218,90 @@ function startMainApp() {
     });
   }, 500);
 
+  async function resyncActiveConversation() {
+    if (state.resyncInFlight) return;
+    const now = Date.now();
+    if (now - state.lastResyncAt < 2000) return;
+    state.resyncInFlight = true;
+    state.lastResyncAt = now;
+    try {
+      const profile = state.chat.activeProfile;
+      const prefix = !profile || profile === "default" ? "" : `/p/${profile}`;
+      if (state.activeRunId) {
+        const rid = state.activeRunId;
+        const sid = state.activeRunSessionId || state.activeSession?.id || null;
+        try {
+          const st = await apiRequest<any>("GET", `/api/hermes${prefix}/v1/runs/${encodeURIComponent(rid)}`);
+          const status = String(st?.status ?? "").toLowerCase();
+          if (status === "completed" || status === "cancelled" || status === "interrupted" || status === "stopped" || status === "failed") {
+            state.chat.isStreaming = false;
+            state.chat.streamingStartedAt = null;
+            state.chat.commentary = "";
+            state.activeRunId = null;
+            state.activeRunSessionId = null;
+            if (sid && state.activeSession?.id === sid) {
+              const msgs = await fetchSessionMessages(sid, profile).catch(() => null);
+              if (msgs && msgs.length > 0) state.chat.messages = msgs;
+            }
+            if (status === "failed" && st?.error) showToast(String(st.error), true);
+            void refreshSessions();
+            void refreshActiveProjectFiles();
+            if (state.view === "chat") {
+              render();
+              scrollChatToBottom();
+            }
+          } else if (Date.now() - state.lastRunEventAt > 8000) {
+            await invoke("reconnect_chat_run", { runId: rid, profile }).catch(() => {});
+          }
+        } catch (err: any) {
+          if (String(err).includes("HTTP 404")) {
+            state.chat.isStreaming = false;
+            state.chat.streamingStartedAt = null;
+            state.chat.commentary = "";
+            state.activeRunId = null;
+            state.activeRunSessionId = null;
+            if (sid && state.activeSession?.id === sid) {
+              const msgs = await fetchSessionMessages(sid, profile).catch(() => null);
+              if (msgs && msgs.length > 0) state.chat.messages = msgs;
+            }
+            if (state.view === "chat") {
+              render();
+              scrollChatToBottom();
+            }
+          }
+        }
+      } else if (state.activeSession && state.view === "chat") {
+        const sid = state.activeSession.id;
+        const msgs = await fetchSessionMessages(sid, profile).catch(() => null);
+        if (msgs && state.activeSession?.id === sid && !state.chat.isStreaming) {
+          const prevSig = JSON.stringify(state.chat.messages.map((m) => [m.role, m.content.length, m.toolCalls.length]));
+          const nextSig = JSON.stringify(msgs.map((m) => [m.role, m.content.length, m.toolCalls.length]));
+          if (prevSig !== nextSig && msgs.length > 0) {
+            state.chat.messages = msgs;
+            render();
+            scrollChatToBottom();
+          }
+        }
+      }
+    } finally {
+      state.resyncInFlight = false;
+    }
+  }
+
   async function boot() {
     render();
+    await invoke("notify_lang_changed", { lang: getLang() }).catch(() => {});
     await onRunEvent(({ run_id, event }) => handleRunEvent(run_id, event));
     await listen("mox://open-qr", () => void openQRModal());
     await listen<string>("mox://navigate", (e) => {
       const target = e.payload as ViewName;
       if (target) switchView(target);
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) void resyncActiveConversation();
+    });
+    window.addEventListener("focus", () => {
+      void resyncActiveConversation();
     });
     await Promise.all([
       refreshDeckFull(),
@@ -1957,7 +2340,7 @@ function showFatalError(err: unknown) {
   if (!app || app.children.length > 0) return;
   const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
   app.innerHTML = `<div style="padding:28px;color:#eceef4;font-family:-apple-system,system-ui,sans-serif;background:#0b0c0f;min-height:100vh">
-    <strong style="font-size:15px">Erreur au démarrage de MOX</strong>
+    <strong style="font-size:15px">${escapeHtml(t("err_startup_title"))}</strong>
     <pre style="margin-top:12px;padding:12px;border-radius:8px;background:#12141a;border:1px solid rgba(255,255,255,0.12);white-space:pre-wrap;font-size:12px;color:#f87171">${escapeHtml(msg)}</pre>
   </div>`;
 }
