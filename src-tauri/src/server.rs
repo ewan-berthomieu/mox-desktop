@@ -1634,6 +1634,34 @@ async fn handle_immich_video(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn normalize_run_input_body(body: &axum::body::Bytes) -> Option<axum::body::Bytes> {
+    let mut obj = serde_json::from_slice::<Value>(body).ok()?;
+    let input = obj.get("input")?.as_array()?;
+    if input.is_empty() {
+        return None;
+    }
+    let has_message_shape = input.iter().any(|item| item.get("content").is_some() || item.get("role").is_some());
+    if has_message_shape {
+        return None;
+    }
+    let is_content_part_list = input.iter().all(|item| {
+        matches!(
+            item.get("type").and_then(|v| v.as_str()),
+            Some("text" | "input_text" | "image_url" | "input_image")
+        )
+    });
+    if !is_content_part_list {
+        return None;
+    }
+    let parts = Value::Array(input.clone());
+    obj.as_object_mut()?.insert(
+        "input".to_string(),
+        json!([{ "role": "user", "content": parts }]),
+    );
+    let encoded = serde_json::to_vec(&obj).ok()?;
+    Some(axum::body::Bytes::from(encoded))
+}
+
 async fn handle_hermes_proxy(
     State(state): State<CompanionState>,
     Path(rest): Path<String>,
@@ -1652,6 +1680,16 @@ async fn handle_hermes_proxy(
 
     let is_session_create =
         method == axum::http::Method::POST && (rest == "api/sessions" || rest.ends_with("/api/sessions"));
+    let is_run_create =
+        method == axum::http::Method::POST && (rest == "v1/runs" || rest.ends_with("/v1/runs"));
+
+    // Normalize legacy bare content-part lists in POST /v1/runs `input` into
+    // OpenAI Responses message format: [{ "role": "user", "content": [...] }].
+    let body_bytes = if is_run_create && !body_bytes.is_empty() {
+        normalize_run_input_body(&body_bytes).unwrap_or(body_bytes)
+    } else {
+        body_bytes
+    };
 
     let mut proxy_req = state.http.request(method.clone(), &target_url);
     if let Some(key) = state.auth.read_hermes_api_key() {
@@ -1752,6 +1790,31 @@ async fn handle_hermes_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_normalize_run_input_body_wraps_content_parts() {
+        let legacy = json!({
+            "session_id": "s1",
+            "input": [
+                { "type": "text", "text": "Analyse cette image." },
+                { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAAA" } }
+            ]
+        });
+        let raw = axum::body::Bytes::from(serde_json::to_vec(&legacy).unwrap());
+        let fixed = normalize_run_input_body(&raw).expect("should wrap bare content parts");
+        let parsed: Value = serde_json::from_slice(&fixed).unwrap();
+        assert_eq!(parsed["input"][0]["role"], "user");
+        assert_eq!(parsed["input"][0]["content"][0]["type"], "text");
+        assert_eq!(parsed["input"][0]["content"][1]["type"], "image_url");
+
+        // Already-wrapped Responses format must be untouched
+        let wrapped = axum::body::Bytes::from(fixed.clone());
+        assert!(normalize_run_input_body(&wrapped).is_none());
+
+        // Plain string input must be untouched
+        let text_only = axum::body::Bytes::from(serde_json::to_vec(&json!({ "input": "Salut" })).unwrap());
+        assert!(normalize_run_input_body(&text_only).is_none());
+    }
 
     #[tokio::test]
     async fn test_companion_router_cron_patch_and_brain_kind_filter() {

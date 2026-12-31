@@ -256,8 +256,13 @@ async fn start_chat_run(
             input
         };
         payload["input"] = json!([
-            { "type": "text", "text": text },
-            { "type": "image_url", "image_url": { "url": img } }
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": text },
+                    { "type": "image_url", "image_url": { "url": img } }
+                ]
+            }
         ]);
     } else {
         payload["input"] = json!(input);
