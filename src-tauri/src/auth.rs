@@ -178,22 +178,8 @@ impl CompanionAuth {
 
     pub fn build_pairing_qr(&self, port: u16) -> Result<PairingQRResponse, String> {
         let (code, expires_in) = self.issue_pairing_code(300);
-        let hosts = detect_all_reachable_hosts();
+        let urls = collect_companion_urls(port);
         let host_name = host_display_name();
-        let bonjour = local_bonjour_url(port);
-
-        let mut urls: Vec<String> = hosts
-            .iter()
-            .map(|(ip, _)| format!("http://{ip}:{port}"))
-            .collect();
-        if let Some(ref b) = bonjour {
-            if !urls.contains(b) {
-                urls.push(b.clone());
-            }
-        }
-        if urls.is_empty() {
-            urls.push(format!("http://127.0.0.1:{port}"));
-        }
 
         let base_url = urls[0].clone();
         let fallbacks = urls[1..].to_vec();
@@ -295,6 +281,48 @@ pub fn is_private_or_tunnel_ipv4(ip: Ipv4Addr) -> bool {
         return true;
     }
     false
+}
+
+pub const DEFAULT_RELAY_URLS: [&str; 2] = [
+    "http://192.168.20.149:8742",
+    "http://10.0.0.1:8742",
+];
+
+pub fn configured_relay_urls() -> Vec<String> {
+    if let Ok(raw) = std::env::var("MOX_RELAY_URLS") {
+        let list: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    DEFAULT_RELAY_URLS.iter().map(|s| s.to_string()).collect()
+}
+
+/// Returns deduplicated companion URLs: permanent homelab relays, active VPN/LAN IPs, then Bonjour `.local`.
+pub fn collect_companion_urls(port: u16) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut push_unique = |u: String| {
+        if !u.is_empty() && !urls.contains(&u) {
+            urls.push(u);
+        }
+    };
+    for relay in configured_relay_urls() {
+        push_unique(relay);
+    }
+    for (ip, _) in detect_all_reachable_hosts() {
+        push_unique(format!("http://{ip}:{port}"));
+    }
+    if let Some(b) = local_bonjour_url(port) {
+        push_unique(b);
+    }
+    if urls.is_empty() {
+        urls.push(format!("http://127.0.0.1:{port}"));
+    }
+    urls
 }
 
 /// Returns active private/tunnel IPv4 addresses (VPN first, then en0 LAN).

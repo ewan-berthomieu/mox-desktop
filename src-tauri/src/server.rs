@@ -1,4 +1,4 @@
-use crate::auth::{detect_all_reachable_hosts, host_display_name, CompanionAuth};
+use crate::auth::{collect_companion_urls, detect_all_reachable_hosts, host_display_name, CompanionAuth};
 use crate::brain::{BrainDatabase, UpsertOutcome};
 use crate::phone_hub::PhoneNodeHub;
 use crate::projects::ProjectsManager;
@@ -111,6 +111,7 @@ fn build_router(state: CompanionState) -> Router {
         .route("/api/ping", get(handle_ping))
         .route("/api/pair/exchange", post(handle_pair_exchange))
         .route("/api/pair/issue", post(handle_pair_issue))
+        .route("/api/endpoints", get(handle_endpoints))
         // WebSocket Phone Node
         .route("/ws/phone-node", get(handle_ws_phone_node))
         // Deck Telemetry & Controls
@@ -230,7 +231,8 @@ async fn bind_and_serve(
 }
 
 /// Starts the Companion Server on 127.0.0.1:8742 + all active VPN/LAN IPv4 interfaces.
-/// Never binds to 0.0.0.0. Watches every 15s for DHCP/VPN changes and rebinds dropped listeners.
+/// Never binds to 0.0.0.0. Advertises `_mox._tcp` via Bonjour, sends beacons to the
+/// LXC 102 relay, and watches every 15s for DHCP/VPN changes and dropped listeners.
 pub async fn start_companion_server(state: CompanionState) {
     let router = build_router(state.clone());
     let bound: Arc<std::sync::Mutex<HashSet<String>>> = Arc::new(std::sync::Mutex::new(HashSet::new()));
@@ -243,8 +245,34 @@ pub async fn start_companion_server(state: CompanionState) {
         bind_and_serve(target, router.clone(), Arc::clone(&bound)).await;
     }
 
+    // Advertise _mox._tcp on local mDNS (Wi-Fi home, work, hotspot)
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("/usr/bin/dns-sd")
+            .args(["-R", "MOX", "_mox._tcp", "local", &COMPANION_PORT.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    });
+
+    let beacon_http = state.http.clone();
     tokio::spawn(async move {
+        let beacon_url = std::env::var("MOX_RELAY_BEACON_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "http://192.168.20.149:8743/beacon".to_string());
         loop {
+            let ips: Vec<String> = detect_all_reachable_hosts()
+                .into_iter()
+                .map(|(ip, _)| ip)
+                .collect();
+            if !ips.is_empty() {
+                let _ = beacon_http
+                    .post(&beacon_url)
+                    .timeout(Duration::from_secs(2))
+                    .json(&json!({ "ips": ips, "port": COMPANION_PORT }))
+                    .send()
+                    .await;
+            }
             tokio::time::sleep(Duration::from_secs(15)).await;
             let lo = format!("127.0.0.1:{COMPANION_PORT}");
             if !bound.lock().unwrap().contains(&lo) {
@@ -258,6 +286,14 @@ pub async fn start_companion_server(state: CompanionState) {
             }
         }
     });
+}
+
+async fn handle_endpoints() -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "urls": collect_companion_urls(COMPANION_PORT),
+        "hostName": host_display_name(),
+    }))
 }
 
 // MARK: Handlers
@@ -1861,6 +1897,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_ticket.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. /api/endpoints requires auth and returns permanent relay URLs
+        let ep_unauth = client.get(format!("{base}/api/endpoints")).send().await.unwrap();
+        assert_eq!(ep_unauth.status(), StatusCode::UNAUTHORIZED);
+        let ep_json: Value = client
+            .get(format!("{base}/api/endpoints"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ep_json["ok"], true);
+        let urls = ep_json["urls"].as_array().unwrap();
+        assert!(urls.iter().any(|v| v.as_str().unwrap_or("").contains("192.168.20.149:8742")));
 
         server_handle.abort();
         let _ = std::fs::remove_dir_all(tmp_home);
