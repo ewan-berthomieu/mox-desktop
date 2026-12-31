@@ -1106,15 +1106,24 @@ function startMainApp() {
       const queryParam = state.panels.brainQuery
         ? `&q=${encodeURIComponent(state.panels.brainQuery)}`
         : "";
-      const [stats, mems] = await Promise.all([
+      const graphQ = state.panels.brainGraphQuery
+        ? `?q=${encodeURIComponent(state.panels.brainGraphQuery)}&limit=80`
+        : "?limit=80";
+      const [stats, mems, graph, questions, proposals] = await Promise.all([
         apiRequest<BrainStatsDTO>("GET", "/api/brain/stats"),
         apiRequest<BrainMemoryDTO[]>(
           "GET",
           `/api/brain/memories?limit=100${kindParam}${queryParam}`
         ),
+        apiRequest<any>("GET", `/api/brain/graph${graphQ}`),
+        apiRequest<any[]>("GET", "/api/brain/questions?status=open"),
+        apiRequest<any[]>("GET", "/api/brain/proposals?status=open"),
       ]);
       state.panels.brainStats = stats;
       state.panels.brainMemories = mems;
+      state.panels.brainGraph = graph;
+      state.panels.brainQuestions = questions;
+      state.panels.brainProposals = proposals;
       render();
     } catch (e: any) {
       showToast(String(e), true);
@@ -1702,6 +1711,22 @@ function startMainApp() {
         }
       });
     });
+
+    // Hydrate Immich gallery thumbnails & lightbox viewer
+    hydrateImmichThumbs();
+    document.querySelectorAll<HTMLElement>(".mox-immich-card").forEach((el) => {
+      el.addEventListener("click", () => {
+        void openImmichLightbox({
+          id: el.dataset.immichId || "",
+          type: el.dataset.immichType || "IMAGE",
+          timecode: el.dataset.immichTimecode ? Number(el.dataset.immichTimecode) : null,
+          url: el.dataset.immichUrl || "",
+          caption: el.dataset.immichCaption || "",
+          meta: el.dataset.immichMeta || "",
+          snippet: el.dataset.immichSnippet || "",
+        });
+      });
+    });
     document.querySelectorAll<HTMLElement>("[data-approval-choice]").forEach((el) => {
       el.addEventListener("click", async () => {
         const ap = state.chat.pendingApproval;
@@ -1758,6 +1783,76 @@ function startMainApp() {
       await apiRequest("POST", "/api/brain/memories", { kind, subject: subj, content, tags: "mox", importance: 6 });
       showToast(t("toast_memory_saved"));
       void refreshBrain();
+    });
+    document.querySelectorAll<HTMLElement>("[data-brain-tab]").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.panels.brainTab = (el.dataset.brainTab as any) || "memories";
+        render();
+      });
+    });
+    const bgs = document.getElementById("brain-graph-search") as HTMLInputElement | null;
+    bgs?.addEventListener("input", () => (state.panels.brainGraphQuery = bgs.value));
+    bgs?.addEventListener("keydown", (e) => { if (e.key === "Enter") void refreshBrain(); });
+    document.getElementById("brain-graph-search-btn")?.addEventListener("click", () => void refreshBrain());
+    document.getElementById("brain-deep-link-btn")?.addEventListener("click", async () => {
+      const res = await apiRequest<{ message: string }>("POST", "/api/brain/deep-link", {});
+      showToast(res.message || "Enrichissement lancé");
+      window.setTimeout(() => void refreshBrain(), 4000);
+    });
+    document.getElementById("brain-proactive-run")?.addEventListener("click", async () => {
+      const res = await apiRequest<{ message: string }>("POST", "/api/brain/proactive/run", {});
+      showToast(res.message || "Réflexion MOX lancée");
+      window.setTimeout(() => void refreshBrain(), 4500);
+    });
+    document.querySelectorAll<HTMLElement>("[data-q-opt]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const qid = el.dataset.qOpt!;
+        const ans = el.dataset.qOptVal || "";
+        if (!ans) return;
+        const res = await apiRequest<{ message: string }>("POST", `/api/brain/questions/${qid}/answer`, { answer: ans });
+        showToast(res.message || "Réponse enregistrée");
+        void refreshBrain();
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-q-answer]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const qid = el.dataset.qAnswer!;
+        const inp = document.getElementById(`q-answer-${qid}`) as HTMLInputElement | null;
+        const ans = inp?.value.trim() || "";
+        if (!ans) return;
+        const res = await apiRequest<{ message: string }>("POST", `/api/brain/questions/${qid}/answer`, { answer: ans });
+        showToast(res.message || "Réponse enregistrée");
+        void refreshBrain();
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-q-dismiss]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        await apiRequest("POST", `/api/brain/questions/${el.dataset.qDismiss}/dismiss`, {});
+        void refreshBrain();
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-p-dismiss]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        await apiRequest("POST", `/api/brain/proposals/${el.dataset.pDismiss}/status`, { status: "dismissed" });
+        void refreshBrain();
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-p-launch]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const pid = Number(el.dataset.pLaunch);
+        const prop = state.panels.brainProposals.find((p) => p.id === pid);
+        if (!prop) return;
+        await apiRequest("POST", `/api/brain/proposals/${pid}/status`, { status: "accepted" });
+        const prompt = (prop.actionPlan || `${prop.title} : ${prop.summary}`).trim();
+        await startNewConversationDraft(state.draftWorkspaceId);
+        state.chat.draftText = prompt;
+        render();
+        const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+        if (ta) {
+          ta.value = prompt;
+          ta.focus();
+        }
+      });
     });
     document.querySelectorAll<HTMLElement>("[data-brain-del]").forEach((el) => {
       el.addEventListener("click", async () => {
@@ -1964,6 +2059,7 @@ function startMainApp() {
       });
       updated.interactiveBoostEnabled = Boolean((document.getElementById("de-boost") as HTMLInputElement)?.checked);
       updated.autoUnloadEnabled = Boolean((document.getElementById("de-auto-unload") as HTMLInputElement)?.checked);
+      updated.keepAwakeOnBatteryWithNetwork = Boolean((document.getElementById("de-keep-awake-net") as HTMLInputElement)?.checked);
       try {
         const res = await savePowerPolicy(updated);
         showToast(translateBackendToast(res.message));
@@ -2333,6 +2429,151 @@ function startMainApp() {
   }
 
   void boot();
+}
+
+const immichThumbCache = new Map<string, string>();
+const immichThumbInflight = new Set<string>();
+
+function hydrateImmichThumbs() {
+  document.querySelectorAll<HTMLImageElement>("img[data-immich-thumb-id]").forEach((img) => {
+    const id = img.dataset.immichThumbId || "";
+    if (!id) return;
+    const cached = immichThumbCache.get(id);
+    if (cached) {
+      if (img.src !== cached) img.src = cached;
+      img.classList.add("loaded");
+      return;
+    }
+    if (immichThumbInflight.has(id)) return;
+    immichThumbInflight.add(id);
+    apiGetBinaryBase64(`/api/immich/thumb/${encodeURIComponent(id)}`)
+      .then((b64) => {
+        const dataUrl = `data:image/jpeg;base64,${b64}`;
+        immichThumbCache.set(id, dataUrl);
+        document.querySelectorAll<HTMLImageElement>(`img[data-immich-thumb-id="${CSS.escape(id)}"]`).forEach((el) => {
+          el.src = dataUrl;
+          el.classList.add("loaded");
+        });
+      })
+      .catch(() => {
+        // leave subtle placeholder
+      })
+      .finally(() => {
+        immichThumbInflight.delete(id);
+      });
+  });
+}
+
+async function openImmichLightbox(item: {
+  id: string;
+  type: string;
+  timecode: number | null;
+  url: string;
+  caption: string;
+  meta: string;
+  snippet: string;
+}) {
+  if (!item.id) return;
+  document.getElementById("immich-lightbox-backdrop")?.remove();
+  const isVideo = item.type.toUpperCase() === "VIDEO";
+  const backdrop = document.createElement("div");
+  backdrop.id = "immich-lightbox-backdrop";
+  backdrop.className = "immich-lightbox-backdrop";
+
+  const tcText = isVideo && item.timecode !== null && Number.isFinite(item.timecode)
+    ? `${Math.floor(item.timecode / 60)}:${String(Math.floor(item.timecode % 60)).padStart(2, "0")}`
+    : "";
+
+  const mediaHtml = isVideo
+    ? `<div style="padding:36px;color:var(--text-muted);font-size:13px">${escapeHtml(t("immich_loading"))}</div>`
+    : `<img id="immich-lb-img" alt="${escapeHtml(item.caption)}" />`;
+
+  backdrop.innerHTML = `
+    <div class="immich-lightbox" role="dialog" aria-modal="true">
+      <div class="immich-lightbox-media" id="immich-lb-media">${mediaHtml}</div>
+      <div class="immich-lightbox-footer">
+        <div style="min-width:0;display:flex;flex-direction:column;gap:4px">
+          ${item.meta ? `<div class="mox-immich-meta">${escapeHtml(item.meta)}${tcText ? ` · ${escapeHtml(t("immich_video_at", { tc: tcText }))}` : ""}</div>` : ""}
+          ${item.caption ? `<div style="font-size:13px;color:var(--text);line-height:1.4">${escapeHtml(item.caption)}</div>` : ""}
+          ${item.snippet ? `<div style="font-size:11.5px;color:var(--text-muted)">${escapeHtml(item.snippet)}</div>` : ""}
+        </div>
+        <div class="row" style="gap:8px;flex-shrink:0">
+          ${
+            item.url && /^https?:\/\//i.test(item.url)
+              ? `<a class="btn primary sm" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t("immich_open"))}</a>`
+              : ""
+          }
+          <button type="button" class="btn sm" id="immich-lb-close">${escapeHtml(t("immich_close"))}</button>
+        </div>
+      </div>
+    </div>
+  `;
+  const close = () => {
+    backdrop.remove();
+    window.removeEventListener("keydown", onKey);
+  };
+  const onKey = (ev: KeyboardEvent) => {
+    if (ev.key === "Escape") close();
+  };
+  backdrop.addEventListener("click", (ev) => {
+    if (ev.target === backdrop) close();
+  });
+  document.body.appendChild(backdrop);
+  document.getElementById("immich-lb-close")?.addEventListener("click", close);
+  window.addEventListener("keydown", onKey);
+
+  if (!isVideo) {
+    const imgEl = document.getElementById("immich-lb-img") as HTMLImageElement | null;
+    const cached = immichThumbCache.get(item.id);
+    if (imgEl && cached) {
+      imgEl.src = cached;
+    } else if (imgEl) {
+      try {
+        const b64 = await apiGetBinaryBase64(`/api/immich/thumb/${encodeURIComponent(item.id)}`);
+        const url = `data:image/jpeg;base64,${b64}`;
+        immichThumbCache.set(item.id, url);
+        imgEl.src = url;
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
+  try {
+    const ticketResp = await apiRequest<{ ok: boolean; url: string }>(
+      "POST",
+      `/api/immich/ticket/${encodeURIComponent(item.id)}`
+    );
+    const mediaBox = document.getElementById("immich-lb-media");
+    if (!mediaBox || !ticketResp?.url) return;
+    const video = document.createElement("video");
+    video.controls = true;
+    video.autoplay = true;
+    video.playsInline = true;
+    video.src = ticketResp.url;
+    if (item.timecode !== null && item.timecode > 0) {
+      const seekTo = item.timecode;
+      video.addEventListener(
+        "loadedmetadata",
+        () => {
+          try {
+            video.currentTime = seekTo;
+          } catch {
+            // ignore
+          }
+        },
+        { once: true }
+      );
+    }
+    mediaBox.innerHTML = "";
+    mediaBox.appendChild(video);
+  } catch (err) {
+    const mediaBox = document.getElementById("immich-lb-media");
+    if (mediaBox) {
+      mediaBox.innerHTML = `<div style="padding:28px;color:var(--err);font-size:12.5px">${escapeHtml(String(err))}</div>`;
+    }
+  }
 }
 
 function showFatalError(err: unknown) {

@@ -439,6 +439,8 @@ pub fn run() {
         phone_hub,
         browser,
         ultra_media,
+        immich_tickets: server::ImmichMediaTickets::default(),
+        immich_token: Arc::new(std::sync::Mutex::new(None)),
         http,
     };
 
@@ -461,16 +463,16 @@ pub fn run() {
                 start_companion_server(cs).await;
             });
 
-            // Background PowerPolicy tick every 15s
+            // Background PowerPolicy tick immediately at startup and every 15s
             let pol_deck = Arc::clone(&deck_for_bg);
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     let d = Arc::clone(&pol_deck);
                     let _ = tokio::task::spawn_blocking(move || {
                         d.apply_power_policy_now();
                     })
                     .await;
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 }
             });
 

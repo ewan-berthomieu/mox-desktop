@@ -1,12 +1,15 @@
 import type {
   ArtifactDTO,
+  BrainGraphDTO,
   BrainMemoryDTO,
+  BrainQuestionDTO,
   BrainStatsDTO,
   CronJobDTO,
   DeckSnapshot,
   LiveBrowserStatusDTO,
   MediaStatusDTO,
   NotificationDTO,
+  ProactiveProposalDTO,
   ProjectDTO,
   ProjectFileEntry,
   SentinelAuditDTO,
@@ -24,6 +27,11 @@ export interface PanelsState {
   notifications: NotificationDTO[];
   brainStats: BrainStatsDTO | null;
   brainMemories: BrainMemoryDTO[];
+  brainGraph: BrainGraphDTO | null;
+  brainGraphQuery: string;
+  brainQuestions: BrainQuestionDTO[];
+  brainProposals: ProactiveProposalDTO[];
+  brainTab: "memories" | "graph" | "proactive";
   brainQuery: string;
   brainKind: string;
   crons: CronJobDTO[];
@@ -54,6 +62,11 @@ export function createInitialPanelsState(): PanelsState {
     notifications: [],
     brainStats: null,
     brainMemories: [],
+    brainGraph: null,
+    brainGraphQuery: "",
+    brainQuestions: [],
+    brainProposals: [],
+    brainTab: "memories",
     brainQuery: "",
     brainKind: "all",
     crons: [],
@@ -170,6 +183,7 @@ export function renderInboxPanel(s: PanelsState): string {
 
 export function renderBrainPanel(s: PanelsState): string {
   const st = s.brainStats;
+  const activeTab = s.brainTab || "memories";
   const activeKind = s.brainKind || "all";
   const sortedKinds = sortBrainKinds(Object.entries(st?.byKind ?? {}));
   const newKindDefault =
@@ -181,22 +195,222 @@ export function renderBrainPanel(s: PanelsState): string {
     ])
   );
 
-  const filterPillsHtml = `
-    <div class="brain-filters">
-      <button class="brain-filter-pill ${activeKind === "all" ? "active" : ""}" data-brain-kind="all">
-        ${escapeHtml(t("brain_filter_all", { count: st ? st.active : s.brainMemories.length }))}
+  const relCount = (st?.edges ?? 0) + (st?.memoryLinks ?? 0);
+  const proactiveCount = (st?.openQuestions ?? s.brainQuestions.length) + (st?.openProposals ?? s.brainProposals.length);
+
+  const tabsHtml = `
+    <div class="brain-tabs">
+      <button class="brain-filter-pill ${activeTab === "memories" ? "active" : ""}" data-brain-tab="memories">
+        ${escapeHtml(t("brain_tab_memories", { count: st ? st.active : s.brainMemories.length }))}
       </button>
-      ${sortedKinds
-        .map(
-          ([kind, count]) => `
-          <button class="brain-filter-pill ${activeKind === kind ? "active" : ""}" data-brain-kind="${escapeHtml(kind)}">
-            ${escapeHtml(translateKind(kind))} (${count})
-          </button>
-        `
-        )
-        .join("")}
+      <button class="brain-filter-pill ${activeTab === "graph" ? "active" : ""}" data-brain-tab="graph">
+        ${escapeHtml(t("brain_tab_graph", { count: relCount }))}
+      </button>
+      <button class="brain-filter-pill ${activeTab === "proactive" ? "active" : ""}" data-brain-tab="proactive">
+        ${escapeHtml(t("brain_tab_proactive", { count: proactiveCount }))}
+      </button>
     </div>
   `;
+
+  let bodyHtml = "";
+  if (activeTab === "graph") {
+    const ml = s.brainGraph?.memoryLinks ?? [];
+    const ed = s.brainGraph?.edges ?? [];
+    bodyHtml = `
+      <div class="card">
+        <div class="row">
+          <input class="input" id="brain-graph-search" placeholder="${escapeHtml(t("brain_graph_filter_ph"))}" value="${escapeHtml(s.brainGraphQuery)}" />
+          <button class="btn" id="brain-graph-search-btn">${PANEL_ICONS.search}<span>${escapeHtml(t("brain_search_btn"))}</span></button>
+          <button class="btn primary" id="brain-deep-link-btn">${escapeHtml(t("brain_graph_enrich"))}</button>
+        </div>
+      </div>
+      ${
+        ml.length === 0 && ed.length === 0
+          ? `<div class="card" style="color:var(--text-muted);text-align:center;padding:28px;">${escapeHtml(t("brain_graph_empty"))}</div>`
+          : `
+            ${
+              ml.length > 0
+                ? `<div class="card">
+                    <strong style="font-size:12.5px">${escapeHtml(t("brain_graph_mem_links"))} (${ml.length})</strong>
+                    <div class="graph-list">
+                      ${ml
+                        .map(
+                          (l) => `
+                          <div class="graph-edge-row">
+                            <div class="graph-edge-main">
+                              <span class="graph-node">#${l.srcId} ${escapeHtml(l.srcSubject || "—")}</span>
+                              <span class="tag accent">${escapeHtml(l.rel)}</span>
+                              <span class="graph-node">#${l.dstId} ${escapeHtml(l.dstSubject || "—")}</span>
+                            </div>
+                            ${l.rationale ? `<div class="graph-evidence">${escapeHtml(l.rationale)}</div>` : ""}
+                          </div>
+                        `
+                        )
+                        .join("")}
+                    </div>
+                  </div>`
+                : ""
+            }
+            ${
+              ed.length > 0
+                ? `<div class="card">
+                    <strong style="font-size:12.5px">${escapeHtml(t("brain_graph_entity_edges"))} (${ed.length})</strong>
+                    <div class="graph-list">
+                      ${ed
+                        .map(
+                          (e) => `
+                          <div class="graph-edge-row">
+                            <div class="graph-edge-main">
+                              <span class="graph-node">${escapeHtml(e.src)}</span>
+                              <span class="tag">${escapeHtml(e.rel)}</span>
+                              <span class="graph-node">${escapeHtml(e.dst)}</span>
+                            </div>
+                            ${e.evidence ? `<div class="graph-evidence">${escapeHtml(e.evidence)}</div>` : ""}
+                          </div>
+                        `
+                        )
+                        .join("")}
+                    </div>
+                  </div>`
+                : ""
+            }
+          `
+      }
+    `;
+  } else if (activeTab === "proactive") {
+    bodyHtml = `
+      <div class="card">
+        <div class="row between">
+          <strong style="font-size:13px">${escapeHtml(t("brain_questions_title"))} (${s.brainQuestions.length})</strong>
+          <button class="btn primary sm" id="brain-proactive-run">${escapeHtml(t("brain_proactive_run"))}</button>
+        </div>
+        ${
+          s.brainQuestions.length === 0
+            ? `<div style="color:var(--text-muted);font-size:12.5px;padding:8px 0">${escapeHtml(t("brain_questions_empty"))}</div>`
+            : s.brainQuestions
+                .map(
+                  (q) => `
+                  <div class="proactive-item">
+                    <div class="row between">
+                      <div class="row wrap">
+                        <span class="tag accent">${escapeHtml(q.category)}</span>
+                        <strong>${escapeHtml(q.question)}</strong>
+                      </div>
+                      <button class="btn sm ghost-danger" data-q-dismiss="${q.id}">${escapeHtml(t("brain_dismiss_btn"))}</button>
+                    </div>
+                    ${q.context ? `<div class="graph-evidence">${escapeHtml(q.context)}</div>` : ""}
+                    ${
+                      q.suggestedOptions?.length
+                        ? `<div class="row wrap" style="gap:6px">
+                            ${q.suggestedOptions
+                              .map(
+                                (opt) => `<button class="btn sm soft-accent" data-q-opt="${q.id}" data-q-opt-val="${escapeHtml(opt)}">${escapeHtml(opt)}</button>`
+                              )
+                              .join("")}
+                          </div>`
+                        : ""
+                    }
+                    <div class="row">
+                      <input class="input" id="q-answer-${q.id}" placeholder="${escapeHtml(t("brain_answer_ph"))}" />
+                      <button class="btn sm primary" data-q-answer="${q.id}">${escapeHtml(t("brain_answer_btn"))}</button>
+                    </div>
+                  </div>
+                `
+                )
+                .join("")
+        }
+      </div>
+      <div class="card">
+        <strong style="font-size:13px">${escapeHtml(t("brain_proposals_title"))} (${s.brainProposals.length})</strong>
+        ${
+          s.brainProposals.length === 0
+            ? `<div style="color:var(--text-muted);font-size:12.5px;padding:8px 0">${escapeHtml(t("brain_proposals_empty"))}</div>`
+            : s.brainProposals
+                .map(
+                  (p) => `
+                  <div class="proactive-item">
+                    <div class="row between">
+                      <div class="row wrap">
+                        <span class="tag ok">${escapeHtml(p.category)}</span>
+                        <strong>${escapeHtml(p.title)}</strong>
+                        <span class="tag">P${p.priority}</span>
+                      </div>
+                      <button class="btn sm ghost-danger" data-p-dismiss="${p.id}">${escapeHtml(t("brain_dismiss_btn"))}</button>
+                    </div>
+                    <div style="font-size:13px;color:var(--text-muted)">${escapeHtml(p.summary)}</div>
+                    ${p.rationale ? `<div class="graph-evidence">${escapeHtml(p.rationale)}</div>` : ""}
+                    <div class="row">
+                      <button class="btn sm primary" data-p-launch="${p.id}">${escapeHtml(t("brain_proposal_launch"))}</button>
+                    </div>
+                  </div>
+                `
+                )
+                .join("")
+        }
+      </div>
+    `;
+  } else {
+    const filterPillsHtml = `
+      <div class="brain-filters">
+        <button class="brain-filter-pill ${activeKind === "all" ? "active" : ""}" data-brain-kind="all">
+          ${escapeHtml(t("brain_filter_all", { count: st ? st.active : s.brainMemories.length }))}
+        </button>
+        ${sortedKinds
+          .map(
+            ([kind, count]) => `
+            <button class="brain-filter-pill ${activeKind === kind ? "active" : ""}" data-brain-kind="${escapeHtml(kind)}">
+              ${escapeHtml(translateKind(kind))} (${count})
+            </button>
+          `
+          )
+          .join("")}
+      </div>
+    `;
+
+    bodyHtml = `
+      ${filterPillsHtml}
+      <div class="card">
+        <div class="row">
+          <input class="input" id="brain-search" placeholder="${escapeHtml(t("brain_search_placeholder"))}" value="${escapeHtml(s.brainQuery)}" />
+          <button class="btn" id="brain-search-btn">${PANEL_ICONS.search}<span>${escapeHtml(t("brain_search_btn"))}</span></button>
+        </div>
+        <div class="row wrap">
+          <select class="pill-select" id="brain-new-kind">
+            ${newKindOptions
+              .map(
+                (k) => `<option value="${escapeHtml(k)}" ${newKindDefault === k ? "selected" : ""}>${escapeHtml(translateKind(k))}</option>`
+              )
+              .join("")}
+          </select>
+          <input class="input" id="brain-new-subject" placeholder="${escapeHtml(t("brain_new_subject"))}" style="max-width:190px" />
+          <input class="input" id="brain-new-content" placeholder="${escapeHtml(t("brain_new_content"))}" />
+          <button class="btn primary" id="brain-add-btn">${escapeHtml(t("brain_add_btn"))}</button>
+        </div>
+      </div>
+      ${
+        s.brainMemories.length === 0
+          ? `<div class="card" style="color:var(--text-muted);text-align:center;padding:28px;">${escapeHtml(t("brain_empty"))}</div>`
+          : s.brainMemories
+              .map(
+                (m) => `
+                <div class="card">
+                  <div class="row between">
+                    <div class="row wrap">
+                      <span class="tag accent">${escapeHtml(translateKind(m.kind))}</span>
+                      <strong>${escapeHtml(m.subject || `#${m.id}`)}</strong>
+                      ${m.eventDate ? `<span class="tag">${escapeHtml(m.eventDate)}</span>` : m.createdAt ? `<span class="tag">${escapeHtml(m.createdAt.slice(0, 10))}</span>` : ""}
+                      ${m.source ? `<span class="tag">${escapeHtml(m.source)}</span>` : ""}
+                    </div>
+                    <button class="btn sm ghost-danger" data-brain-del="${m.id}">${escapeHtml(t("brain_forget_btn"))}</button>
+                  </div>
+                  <div style="font-size:13px;color:var(--text-muted);white-space:pre-wrap;">${escapeHtml(m.content)}</div>
+                </div>
+              `
+              )
+              .join("")
+      }
+    `;
+  }
 
   return `
     <div class="panel-scroll">
@@ -209,7 +423,7 @@ export function renderBrainPanel(s: PanelsState): string {
               ? t("brain_stats", {
                   active: st.active,
                   archived: st.archived,
-                  edges: st.edges,
+                  edges: relCount,
                 })
               : t("loading")
           )}
@@ -218,46 +432,8 @@ export function renderBrainPanel(s: PanelsState): string {
             <button class="btn" id="brain-forget-topic">${escapeHtml(t("brain_forget_topic"))}</button>
           </div>
         </div>
-        ${filterPillsHtml}
-        <div class="card">
-          <div class="row">
-            <input class="input" id="brain-search" placeholder="${escapeHtml(t("brain_search_placeholder"))}" value="${escapeHtml(s.brainQuery)}" />
-            <button class="btn" id="brain-search-btn">${PANEL_ICONS.search}<span>${escapeHtml(t("brain_search_btn"))}</span></button>
-          </div>
-          <div class="row wrap">
-            <select class="pill-select" id="brain-new-kind">
-              ${newKindOptions
-                .map(
-                  (k) => `<option value="${escapeHtml(k)}" ${newKindDefault === k ? "selected" : ""}>${escapeHtml(translateKind(k))}</option>`
-                )
-                .join("")}
-            </select>
-            <input class="input" id="brain-new-subject" placeholder="${escapeHtml(t("brain_new_subject"))}" style="max-width:190px" />
-            <input class="input" id="brain-new-content" placeholder="${escapeHtml(t("brain_new_content"))}" />
-            <button class="btn primary" id="brain-add-btn">${escapeHtml(t("brain_add_btn"))}</button>
-          </div>
-        </div>
-        ${
-          s.brainMemories.length === 0
-            ? `<div class="card" style="color:var(--text-muted);text-align:center;padding:28px;">${escapeHtml(t("brain_empty"))}</div>`
-            : s.brainMemories
-                .map(
-                  (m) => `
-                  <div class="card">
-                    <div class="row between">
-                      <div class="row wrap">
-                        <span class="tag accent">${escapeHtml(translateKind(m.kind))}</span>
-                        <strong>${escapeHtml(m.subject || `#${m.id}`)}</strong>
-                        ${m.source ? `<span class="tag">${escapeHtml(m.source)}</span>` : ""}
-                      </div>
-                      <button class="btn sm ghost-danger" data-brain-del="${m.id}">${escapeHtml(t("brain_forget_btn"))}</button>
-                    </div>
-                    <div style="font-size:13px;color:var(--text-muted);white-space:pre-wrap;">${escapeHtml(m.content)}</div>
-                  </div>
-                `
-                )
-                .join("")
-        }
+        ${tabsHtml}
+        ${bodyHtml}
       </div>
     </div>
   `;

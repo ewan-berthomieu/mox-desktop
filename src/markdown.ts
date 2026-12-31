@@ -12,6 +12,74 @@ export function escapeHtml(raw: string): string {
 
 const markedByLang = new Map<Lang, Marked>();
 
+interface ImmichCard {
+  id: string;
+  type?: string;
+  date?: string;
+  city?: string;
+  caption?: string;
+  timecode?: number | null;
+  snippet?: string;
+  immich_url?: string;
+  immichUrl?: string;
+}
+
+export function formatTimecode(sec?: number | null): string {
+  if (sec == null || !Number.isFinite(sec) || sec < 0) return "";
+  const total = Math.floor(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function renderImmichGallery(rawJson: string, lang: Lang): string | null {
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const cards = (parsed as ImmichCard[]).filter((c) => c && typeof c.id === "string" && c.id.length > 0);
+    if (!cards.length) return null;
+    const html = cards
+      .slice(0, 12)
+      .map((c) => {
+        const isVideo = (c.type || "").toUpperCase() === "VIDEO";
+        const tcNum = typeof c.timecode === "number" && c.timecode >= 0 ? c.timecode : null;
+        const tcText = isVideo && tcNum !== null ? formatTimecode(tcNum) : "";
+        const meta = [c.date || "", c.city || ""].filter(Boolean).join(" · ");
+        const url = c.immich_url || c.immichUrl || "";
+        const safeUrl = url && /^https?:\/\//i.test(url) ? url : "";
+        const caption = c.caption || "";
+        const snippet = c.snippet || "";
+        return `<button type="button" class="mox-immich-card"
+          data-immich-id="${escapeHtml(c.id)}"
+          data-immich-type="${isVideo ? "VIDEO" : "IMAGE"}"
+          data-immich-timecode="${tcNum !== null ? String(tcNum) : ""}"
+          data-immich-url="${escapeHtml(safeUrl)}"
+          data-immich-caption="${escapeHtml(caption)}"
+          data-immich-meta="${escapeHtml(meta)}"
+          data-immich-snippet="${escapeHtml(snippet)}">
+          <div class="mox-immich-thumb-wrap">
+            <img class="mox-immich-thumb" data-immich-thumb-id="${escapeHtml(c.id)}" alt="${escapeHtml(caption)}" loading="lazy" />
+            <span class="mox-immich-loading">${escapeHtml(t("immich_loading", undefined, lang))}</span>
+            ${
+              isVideo
+                ? `<span class="mox-immich-video-badge"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.5l7.5 4.5L5 12.5V3.5z"/></svg>${tcText ? `<span>${escapeHtml(tcText)}</span>` : `<span>VIDEO</span>`}</span>`
+                : ""
+            }
+          </div>
+          <div class="mox-immich-body">
+            ${meta ? `<div class="mox-immich-meta">${escapeHtml(meta)}</div>` : ""}
+            ${caption ? `<div class="mox-immich-caption">${escapeHtml(caption)}</div>` : ""}
+            ${snippet ? `<div class="mox-immich-snippet">${escapeHtml(snippet)}</div>` : ""}
+          </div>
+        </button>`;
+      })
+      .join("");
+    return `<div class="mox-immich-grid">${html}</div>`;
+  } catch {
+    return null;
+  }
+}
+
 function getMarkedInstance(lang: Lang): Marked {
   const existing = markedByLang.get(lang);
   if (existing) return existing;
@@ -22,7 +90,12 @@ function getMarkedInstance(lang: Lang): Marked {
     gfm: true,
     renderer: {
       code({ text, lang: codeLang }) {
-        const language = escapeHtml((codeLang || "text").trim());
+        const cleanLang = (codeLang || "text").trim().toLowerCase();
+        if (cleanLang === "mox-immich") {
+          const gallery = renderImmichGallery(text, lang);
+          if (gallery) return gallery;
+        }
+        const language = escapeHtml(cleanLang || "text");
         const escaped = escapeHtml(text);
         const b64 = btoa(unescape(encodeURIComponent(text)));
         return `<div class="code-block"><div class="code-header"><span>${language}</span><button class="code-copy" data-copy-b64="${b64}">${copyLabel}</button></div><pre><code>${escaped}</code></pre></div>`;
@@ -62,6 +135,7 @@ export function humanizeToolName(name: string, lang: Lang = getLang()): string {
   if (n.includes("contact")) return t("tool_contacts", undefined, lang);
   if (n.includes("secret")) return t("tool_secret", undefined, lang);
   if (n.includes("vm110")) return t("tool_vm110", undefined, lang);
+  if (n.includes("immich")) return t("tool_immich", undefined, lang);
   return name;
 }
 

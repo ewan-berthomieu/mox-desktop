@@ -27,6 +27,36 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 pub const COMPANION_PORT: u16 = 8742;
+pub const IMMICH_BRAIN_BASE_URL: &str = "http://192.168.20.159:8770";
+
+#[derive(Clone, Default)]
+pub struct ImmichMediaTickets {
+    inner: Arc<std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>>,
+}
+
+impl ImmichMediaTickets {
+    pub fn issue(&self, asset_id: &str, ttl_secs: u64) -> String {
+        let ticket = crate::auth::random_hex(24);
+        let now = std::time::Instant::now();
+        let mut map = self.inner.lock().unwrap();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.insert(
+            ticket.clone(),
+            (asset_id.to_string(), now + Duration::from_secs(ttl_secs)),
+        );
+        ticket
+    }
+
+    pub fn validate(&self, ticket: &str, asset_id: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut map = self.inner.lock().unwrap();
+        map.retain(|_, (_, exp)| *exp > now);
+        match map.get(ticket) {
+            Some((allowed_id, exp)) if *exp > now => allowed_id == asset_id,
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct CompanionState {
@@ -37,7 +67,16 @@ pub struct CompanionState {
     pub phone_hub: Arc<PhoneNodeHub>,
     pub browser: Arc<LiveBrowserController>,
     pub ultra_media: Arc<UltraMediaCoordinator>,
+    pub immich_tickets: ImmichMediaTickets,
+    pub immich_token: Arc<std::sync::Mutex<Option<String>>>,
     pub http: reqwest::Client,
+}
+
+fn has_ticket_query(req: &Request) -> bool {
+    req.uri()
+        .query()
+        .map(|q| q.split('&').any(|pair| pair.starts_with("ticket=") && pair.len() > 7))
+        .unwrap_or(false)
 }
 
 async fn bearer_middleware(
@@ -47,6 +86,9 @@ async fn bearer_middleware(
 ) -> Response {
     let path = req.uri().path();
     if path == "/api/ping" || path == "/api/pair/exchange" {
+        return next.run(req).await;
+    }
+    if path.starts_with("/api/immich/video/") && has_ticket_query(&req) {
         return next.run(req).await;
     }
     let auth_header = req
@@ -68,6 +110,7 @@ fn build_router(state: CompanionState) -> Router {
         // Public
         .route("/api/ping", get(handle_ping))
         .route("/api/pair/exchange", post(handle_pair_exchange))
+        .route("/api/pair/issue", post(handle_pair_issue))
         // WebSocket Phone Node
         .route("/ws/phone-node", get(handle_ws_phone_node))
         // Deck Telemetry & Controls
@@ -105,6 +148,14 @@ fn build_router(state: CompanionState) -> Router {
         .route("/api/brain/ingest", post(handle_brain_ingest))
         .route("/api/brain/forget-topic", post(handle_brain_forget_topic))
         .route("/api/brain/export", get(handle_brain_export))
+        .route("/api/brain/graph", get(handle_brain_graph))
+        .route("/api/brain/questions", get(handle_brain_questions))
+        .route("/api/brain/questions/{id}/answer", post(handle_brain_question_answer))
+        .route("/api/brain/questions/{id}/dismiss", post(handle_brain_question_dismiss))
+        .route("/api/brain/proposals", get(handle_brain_proposals))
+        .route("/api/brain/proposals/{id}/status", post(handle_brain_proposal_status))
+        .route("/api/brain/deep-link", post(handle_brain_deep_link))
+        .route("/api/brain/proactive/run", post(handle_brain_proactive_run))
         // Crons
         .route("/api/crons", get(handle_crons_list).post(handle_crons_create))
         .route("/api/crons/create", post(handle_crons_create))
@@ -148,50 +199,61 @@ fn build_router(state: CompanionState) -> Router {
         // Health & Share
         .route("/api/health/sync", post(handle_health_sync))
         .route("/api/share", post(handle_share))
+        // Immich-Brain Gallery Proxy (VM 110 :8770)
+        .route("/api/immich/stats", get(handle_immich_stats))
+        .route("/api/immich/thumb/{id}", get(handle_immich_thumb))
+        .route("/api/immich/ticket/{id}", post(handle_immich_ticket))
+        .route("/api/immich/video/{id}", get(handle_immich_video))
         // Hermes Agent zero-buffering proxy (/api/hermes/* -> 127.0.0.1:8642/*)
         .route("/api/hermes/{*rest}", axum::routing::any(handle_hermes_proxy))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_middleware))
         .with_state(state)
 }
 
-async fn bind_and_serve(addr_str: String, router: Router) -> bool {
+async fn bind_and_serve(
+    addr_str: String,
+    router: Router,
+    bound: Arc<std::sync::Mutex<HashSet<String>>>,
+) -> bool {
     let Ok(addr) = addr_str.parse::<SocketAddr>() else {
         return false;
     };
     let Ok(listener) = TcpListener::bind(addr).await else {
         return false;
     };
+    bound.lock().unwrap().insert(addr_str.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
+        bound.lock().unwrap().remove(&addr_str);
     });
     true
 }
 
 /// Starts the Companion Server on 127.0.0.1:8742 + all active VPN/LAN IPv4 interfaces.
-/// Never binds to 0.0.0.0. Watches every 15s for DHCP/VPN changes.
+/// Never binds to 0.0.0.0. Watches every 15s for DHCP/VPN changes and rebinds dropped listeners.
 pub async fn start_companion_server(state: CompanionState) {
     let router = build_router(state.clone());
-    let mut bound: HashSet<String> = HashSet::new();
+    let bound: Arc<std::sync::Mutex<HashSet<String>>> = Arc::new(std::sync::Mutex::new(HashSet::new()));
 
     let lo = format!("127.0.0.1:{COMPANION_PORT}");
-    if bind_and_serve(lo.clone(), router.clone()).await {
-        bound.insert(lo);
-    }
+    bind_and_serve(lo, router.clone(), Arc::clone(&bound)).await;
 
     for (ip, _) in detect_all_reachable_hosts() {
         let target = format!("{ip}:{COMPANION_PORT}");
-        if bind_and_serve(target.clone(), router.clone()).await {
-            bound.insert(target);
-        }
+        bind_and_serve(target, router.clone(), Arc::clone(&bound)).await;
     }
 
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
+            let lo = format!("127.0.0.1:{COMPANION_PORT}");
+            if !bound.lock().unwrap().contains(&lo) {
+                bind_and_serve(lo, router.clone(), Arc::clone(&bound)).await;
+            }
             for (ip, _) in detect_all_reachable_hosts() {
                 let target = format!("{ip}:{COMPANION_PORT}");
-                if !bound.contains(&target) && bind_and_serve(target.clone(), router.clone()).await {
-                    bound.insert(target);
+                if !bound.lock().unwrap().contains(&target) {
+                    bind_and_serve(target, router.clone(), Arc::clone(&bound)).await;
                 }
             }
         }
@@ -201,11 +263,14 @@ pub async fn start_companion_server(state: CompanionState) {
 // MARK: Handlers
 
 async fn handle_ping(State(state): State<CompanionState>) -> impl IntoResponse {
-    let gw = std::net::TcpStream::connect_timeout(
-        &format!("127.0.0.1:{}", state.auth.read_hermes_api_port()).parse().unwrap(),
-        Duration::from_millis(200),
+    let port = state.auth.read_hermes_api_port();
+    let gw = tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
     )
-    .is_ok();
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false);
     Json(json!({
         "ok": true,
         "version": "4.2.0",
@@ -220,6 +285,15 @@ struct PairExchangeReq {
     pair_code: String,
     #[allow(dead_code)]
     device_name: Option<String>,
+}
+
+async fn handle_pair_issue(State(state): State<CompanionState>) -> impl IntoResponse {
+    let (code, ttl) = state.auth.issue_pairing_code(300);
+    Json(json!({
+        "ok": true,
+        "pairCode": code,
+        "expiresInSeconds": ttl
+    }))
 }
 
 async fn handle_pair_exchange(
@@ -353,8 +427,26 @@ async fn handle_deck_launch_at_login(
     }
 }
 
-async fn handle_projects_list(State(state): State<CompanionState>) -> impl IntoResponse {
-    Json(state.projects.list_projects())
+async fn handle_projects_list(State(state): State<CompanionState>) -> Response {
+    let projects = Arc::clone(&state.projects);
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || projects.list_projects()),
+    )
+    .await
+    {
+        Ok(Ok(list)) => Json(list).into_response(),
+        _ => (
+            StatusCode::OK,
+            Json(json!({
+                "projectsRoot": "",
+                "projects": [],
+                "availableFolders": [],
+                "sessionProjects": {}
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -366,10 +458,19 @@ struct CreateProjectReq {
 async fn handle_projects_create(
     State(state): State<CompanionState>,
     Json(body): Json<CreateProjectReq>,
-) -> impl IntoResponse {
-    match state.projects.create_project(&body.name, body.description.as_deref()) {
-        Ok(proj) => (StatusCode::CREATED, Json(json!({ "ok": true, "project": proj }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+) -> Response {
+    let projects = Arc::clone(&state.projects);
+    match tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::task::spawn_blocking(move || {
+            projects.create_project(&body.name, body.description.as_deref())
+        }),
+    )
+    .await
+    {
+        Ok(Ok(Ok(proj))) => (StatusCode::CREATED, Json(json!({ "ok": true, "project": proj }))).into_response(),
+        Ok(Ok(Err(e))) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+        _ => (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "ok": false, "message": "Accès dossier macOS en attente d'autorisation" }))).into_response(),
     }
 }
 
@@ -381,10 +482,17 @@ struct OpenFolderReq {
 async fn handle_projects_open(
     State(state): State<CompanionState>,
     Json(body): Json<OpenFolderReq>,
-) -> impl IntoResponse {
-    match state.projects.open_existing_folder(&body.path) {
-        Ok(proj) => (StatusCode::OK, Json(json!({ "ok": true, "project": proj }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+) -> Response {
+    let projects = Arc::clone(&state.projects);
+    match tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::task::spawn_blocking(move || projects.open_existing_folder(&body.path)),
+    )
+    .await
+    {
+        Ok(Ok(Ok(proj))) => (StatusCode::OK, Json(json!({ "ok": true, "project": proj }))).into_response(),
+        Ok(Ok(Err(e))) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+        _ => (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "ok": false, "message": "Accès dossier macOS en attente d'autorisation" }))).into_response(),
     }
 }
 
@@ -434,11 +542,18 @@ async fn handle_projects_bind(
 async fn handle_projects_files(
     State(state): State<CompanionState>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
     let decoded = urlencoding::decode(&id).map(|s| s.into_owned()).unwrap_or(id);
-    match state.projects.list_project_files(&decoded) {
-        Ok(files) => (StatusCode::OK, Json(json!({ "ok": true, "files": files }))).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "message": e }))).into_response(),
+    let projects = Arc::clone(&state.projects);
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || projects.list_project_files(&decoded)),
+    )
+    .await
+    {
+        Ok(Ok(Ok(files))) => (StatusCode::OK, Json(json!({ "ok": true, "files": files }))).into_response(),
+        Ok(Ok(Err(e))) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "message": e }))).into_response(),
+        _ => (StatusCode::OK, Json(json!({ "ok": true, "files": [] }))).into_response(),
     }
 }
 
@@ -481,23 +596,34 @@ async fn handle_gateway_restart(State(state): State<CompanionState>) -> impl Int
     Json(json!({ "ok": true, "message": "Redémarrage gateway demandé" }))
 }
 
-async fn handle_brain_stats(State(state): State<CompanionState>) -> impl IntoResponse {
-    Json(state.brain.stats())
+async fn handle_brain_stats(State(state): State<CompanionState>) -> Response {
+    let brain = Arc::clone(&state.brain);
+    match tokio::task::spawn_blocking(move || brain.stats()).await {
+        Ok(stats) => Json(stats).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn handle_brain_list(
     State(state): State<CompanionState>,
     Query(q): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    let kind = q.get("kind").filter(|s| !s.is_empty() && *s != "all").map(|s| s.as_str());
+) -> Response {
+    let kind = q.get("kind").filter(|s| !s.is_empty() && *s != "all").cloned();
     let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(200);
-    let query = q.get("q").map(|s| s.trim()).unwrap_or("");
-    let rows = if query.is_empty() {
-        state.brain.list_memories(kind, limit)
-    } else {
-        state.brain.search_memories(query, kind, limit)
-    };
-    Json(rows)
+    let query = q.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
+    let brain = Arc::clone(&state.brain);
+    match tokio::task::spawn_blocking(move || {
+        if query.is_empty() {
+            brain.list_memories(kind.as_deref(), limit)
+        } else {
+            brain.search_memories(&query, kind.as_deref(), limit)
+        }
+    })
+    .await
+    {
+        Ok(rows) => Json(rows).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -630,6 +756,117 @@ async fn handle_brain_forget_topic(
 async fn handle_brain_export(State(state): State<CompanionState>) -> impl IntoResponse {
     let md = state.brain.export_markdown();
     ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md)
+}
+
+async fn handle_brain_graph(
+    State(state): State<CompanionState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let query = q.get("q").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(80);
+    let brain = Arc::clone(&state.brain);
+    match tokio::task::spawn_blocking(move || brain.get_graph(query.as_deref(), limit)).await {
+        Ok(graph) => Json(graph).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn handle_brain_questions(
+    State(state): State<CompanionState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let status = q.get("status").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(40);
+    let brain = Arc::clone(&state.brain);
+    match tokio::task::spawn_blocking(move || brain.list_questions(status.as_deref(), limit)).await {
+        Ok(items) => Json(items).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct QuestionAnswerReq {
+    answer: String,
+}
+
+async fn handle_brain_question_answer(
+    State(state): State<CompanionState>,
+    Path(id): Path<i64>,
+    Json(body): Json<QuestionAnswerReq>,
+) -> Response {
+    let brain = Arc::clone(&state.brain);
+    let ans = body.answer;
+    match tokio::task::spawn_blocking(move || brain.answer_question(id, &ans)).await {
+        Ok(Ok(q)) => Json(json!({ "ok": true, "question": q, "message": "Réponse enregistrée et apprise" })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn handle_brain_question_dismiss(
+    State(state): State<CompanionState>,
+    Path(id): Path<i64>,
+) -> Response {
+    let brain = Arc::clone(&state.brain);
+    match tokio::task::spawn_blocking(move || brain.dismiss_question(id)).await {
+        Ok(ok) => Json(json!({ "ok": ok, "message": if ok { "Question ignorée" } else { "Introuvable" } })).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn handle_brain_proposals(
+    State(state): State<CompanionState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let status = q.get("status").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(40);
+    let brain = Arc::clone(&state.brain);
+    match tokio::task::spawn_blocking(move || brain.list_proposals(status.as_deref(), limit)).await {
+        Ok(items) => Json(items).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProposalStatusReq {
+    status: String,
+}
+
+async fn handle_brain_proposal_status(
+    State(state): State<CompanionState>,
+    Path(id): Path<i64>,
+    Json(body): Json<ProposalStatusReq>,
+) -> Response {
+    let brain = Arc::clone(&state.brain);
+    let st = body.status;
+    match tokio::task::spawn_blocking(move || brain.update_proposal_status(id, &st)).await {
+        Ok(ok) => Json(json!({ "ok": ok })).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn handle_brain_deep_link() -> impl IntoResponse {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let py = format!("{home}/.hermes/mcp/venv/bin/python");
+    let script = format!("{home}/.hermes/scripts/brain_consolidate.py");
+    if std::path::Path::new(&py).exists() && std::path::Path::new(&script).exists() {
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new(py).args([script, "--deep-link".into()]).output();
+        });
+    }
+    Json(json!({ "ok": true, "message": "Enrichissement du graphe lancé" }))
+}
+
+async fn handle_brain_proactive_run() -> impl IntoResponse {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let py = format!("{home}/.hermes/mcp/venv/bin/python");
+    let script = format!("{home}/.hermes/scripts/muse_proactive.py");
+    if std::path::Path::new(&py).exists() && std::path::Path::new(&script).exists() {
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new(py).args([script, "--force".into()]).output();
+        });
+    }
+    Json(json!({ "ok": true, "message": "Réflexion proactive MOX lancée" }))
 }
 
 async fn handle_crons_list(State(state): State<CompanionState>) -> impl IntoResponse {
@@ -1069,8 +1306,24 @@ async fn handle_voice_chat(
         .into_response()
 }
 
-async fn handle_coaching_summary(State(state): State<CompanionState>) -> impl IntoResponse {
-    Json(state.brain.build_coaching_summary())
+async fn handle_coaching_summary(State(state): State<CompanionState>) -> Response {
+    let brain = Arc::clone(&state.brain);
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || brain.build_coaching_summary()),
+    )
+    .await
+    {
+        Ok(Ok(summary)) => Json(summary).into_response(),
+        _ => Json(json!({
+            "healthEntries": [],
+            "budgetNotes": [],
+            "recentInvoices": [],
+            "wishlistItems": [],
+            "generatedAt": ""
+        }))
+        .into_response(),
+    }
 }
 
 async fn handle_media_status(State(state): State<CompanionState>) -> impl IntoResponse {
@@ -1161,6 +1414,189 @@ async fn handle_share(
 }
 
 // MARK: Zero-Buffering Hermes Agent Proxy (/api/hermes/* -> 127.0.0.1:8642/*)
+
+fn resolve_immich_token(state: &CompanionState) -> Option<String> {
+    {
+        let guard = state.immich_token.lock().unwrap();
+        if let Some(ref tok) = *guard {
+            if !tok.is_empty() {
+                return Some(tok.clone());
+            }
+        }
+    }
+    let loaded = state.auth.read_immich_brain_token()?;
+    *state.immich_token.lock().unwrap() = Some(loaded.clone());
+    Some(loaded)
+}
+
+fn immich_brain_url() -> String {
+    std::env::var("IMMICH_BRAIN_URL")
+        .ok()
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| IMMICH_BRAIN_BASE_URL.to_string())
+}
+
+fn normalize_immich_asset_id(raw: &str) -> &str {
+    raw.strip_suffix(".mp4")
+        .or_else(|| raw.strip_suffix(".mov"))
+        .unwrap_or(raw)
+}
+
+fn is_valid_asset_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+async fn handle_immich_stats(State(state): State<CompanionState>) -> Response {
+    let Some(token) = resolve_immich_token(&state) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "message": "IMMICH_BRAIN_TOKEN missing" })),
+        )
+            .into_response();
+    };
+    let url = format!("{}/stats", immich_brain_url());
+    match state.http.get(url).bearer_auth(token).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(text))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "message": format!("immich-brain unreachable: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_immich_thumb(
+    State(state): State<CompanionState>,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_valid_asset_id(&id) {
+        return (StatusCode::BAD_REQUEST, "Invalid asset id").into_response();
+    }
+    let Some(token) = resolve_immich_token(&state) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "IMMICH_BRAIN_TOKEN missing").into_response();
+    };
+    let url = format!("{}/thumb/{id}", immich_brain_url());
+    match state.http.get(url).bearer_auth(token).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .cloned()
+                .unwrap_or_else(|| axum::http::HeaderValue::from_static("image/jpeg"));
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::CACHE_CONTROL, "private, max-age=3600")
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("immich-brain error: {e}")).into_response(),
+    }
+}
+
+async fn handle_immich_ticket(
+    State(state): State<CompanionState>,
+    Path(id): Path<String>,
+) -> Response {
+    let clean_id = normalize_immich_asset_id(&id);
+    if !is_valid_asset_id(clean_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": "Invalid id" }))).into_response();
+    }
+    let ticket = state.immich_tickets.issue(clean_id, 180);
+    Json(json!({
+        "ok": true,
+        "ticket": ticket,
+        "url": format!("http://127.0.0.1:{COMPANION_PORT}/api/immich/video/{clean_id}.mp4?ticket={ticket}")
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct TicketQuery {
+    ticket: Option<String>,
+}
+
+async fn handle_immich_video(
+    State(state): State<CompanionState>,
+    Path(id): Path<String>,
+    Query(q): Query<TicketQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let clean_id = normalize_immich_asset_id(&id);
+    if !is_valid_asset_id(clean_id) {
+        return (StatusCode::BAD_REQUEST, "Invalid asset id").into_response();
+    }
+    // Validate either Bearer header (already checked by middleware) or single-asset ticket
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let bearer_ok = state.auth.validate_bearer(auth_header);
+    let ticket_ok = q
+        .ticket
+        .as_deref()
+        .map(|t| state.immich_tickets.validate(t, clean_id))
+        .unwrap_or(false);
+    if !bearer_ok && !ticket_ok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "message": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    let Some(token) = resolve_immich_token(&state) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "IMMICH_BRAIN_TOKEN missing").into_response();
+    };
+    let url = format!("{}/video/{clean_id}", immich_brain_url());
+    let mut upstream_req = state.http.get(url).bearer_auth(token);
+    if let Some(range) = headers.get(header::RANGE) {
+        upstream_req = upstream_req.header(header::RANGE, range);
+    }
+    let upstream = match upstream_req.send().await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("immich-brain error: {e}")).into_response(),
+    };
+    let mut builder = Response::builder().status(upstream.status());
+    let has_ct = upstream.headers().contains_key(header::CONTENT_TYPE);
+    let has_accept_ranges = upstream.headers().contains_key(header::ACCEPT_RANGES);
+    for h in [
+        header::CONTENT_TYPE,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+        header::CONTENT_LENGTH,
+        header::ETAG,
+    ] {
+        if let Some(val) = upstream.headers().get(&h) {
+            builder = builder.header(h, val);
+        }
+    }
+    if !has_ct {
+        builder = builder.header(header::CONTENT_TYPE, "video/mp4");
+    }
+    if !has_accept_ranges {
+        builder = builder.header(header::ACCEPT_RANGES, "bytes");
+    }
+    let stream = upstream
+        .bytes_stream()
+        .map(|res| res.map_err(std::io::Error::other));
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
 
 async fn handle_hermes_proxy(
     State(state): State<CompanionState>,
@@ -1256,6 +1692,8 @@ mod tests {
             phone_hub,
             browser,
             ultra_media,
+            immich_tickets: ImmichMediaTickets::default(),
+            immich_token: Arc::new(std::sync::Mutex::new(None)),
             http: reqwest::Client::new(),
         };
 
@@ -1381,7 +1819,62 @@ mod tests {
         assert_eq!(infra_list.len(), 1);
         assert_eq!(infra_list[0]["kind"], "infra");
 
+        // 5. Immich media ticket scoping, .mp4 suffix stripping & rejection
+        let ticket_json: Value = client
+            .post(format!("{base}/api/immich/ticket/asset-abc"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket = ticket_json["ticket"].as_str().unwrap();
+        let ticket_url = ticket_json["url"].as_str().unwrap();
+        assert!(ticket_url.contains("/api/immich/video/asset-abc.mp4?ticket="));
+
+        let wrong_asset = client
+            .get(format!("{base}/api/immich/video/asset-other?ticket={ticket}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_asset.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_asset_mp4 = client
+            .get(format!("{base}/api/immich/video/asset-other.mp4?ticket={ticket}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_asset_mp4.status(), StatusCode::UNAUTHORIZED);
+
+        let right_asset_mp4 = client
+            .get(format!("{base}/api/immich/video/asset-abc.mp4?ticket={ticket}"))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(right_asset_mp4.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(right_asset_mp4.status(), StatusCode::BAD_REQUEST);
+
+        let bad_ticket = client
+            .get(format!("{base}/api/immich/video/asset-abc?ticket=invalid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ticket.status(), StatusCode::UNAUTHORIZED);
+
         server_handle.abort();
         let _ = std::fs::remove_dir_all(tmp_home);
+    }
+
+    #[test]
+    fn test_immich_media_ticket_lifecycle() {
+        let tickets = ImmichMediaTickets::default();
+        let t = tickets.issue("photo-123", 60);
+        assert!(tickets.validate(&t, "photo-123"));
+        assert!(!tickets.validate(&t, "photo-999"));
+        assert!(!tickets.validate("bogus", "photo-123"));
+        let expired = tickets.issue("photo-exp", 0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!tickets.validate(&expired, "photo-exp"));
     }
 }

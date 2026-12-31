@@ -87,6 +87,8 @@ pub struct PowerPolicyDTO {
     pub auto_unload_enabled: bool,
     #[serde(default = "default_15")]
     pub auto_unload_threshold: i64,
+    #[serde(default = "default_true")]
+    pub keep_awake_on_battery_with_network: bool,
 }
 
 fn default_mode() -> String { "auto".into() }
@@ -113,6 +115,7 @@ impl Default for PowerPolicyDTO {
             interactive_boost_enabled: true,
             auto_unload_enabled: true,
             auto_unload_threshold: 15,
+            keep_awake_on_battery_with_network: true,
         }
     }
 }
@@ -224,6 +227,8 @@ pub struct DeckFullStateDTO {
     pub phone_connected: bool,
     pub phone_device_name: String,
     pub inference_active: bool,
+    pub keep_awake_active: bool,
+    pub network_online: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +278,7 @@ pub struct PowerDecision {
     pub band: BatteryBand,
     pub should_unload: bool,
     pub should_reload: bool,
+    pub should_keep_awake: bool,
 }
 
 pub fn clamp_gpu_share(percent: i64) -> i64 {
@@ -287,14 +293,20 @@ pub fn evaluate_power_policy(
     splash_healthy: bool,
     splash_unloaded: bool,
     auto_unloaded_by_policy: bool,
+    network_online: bool,
+    eco_forced: bool,
 ) -> PowerDecision {
-    if policy.mode == "auto" && policy.auto_unload_enabled && power.valid {
-        if !power.on_ac && power.percent <= policy.auto_unload_threshold && splash_healthy && !splash_unloaded {
+    let battery_critical = power.valid && !power.on_ac && power.percent <= policy.auto_unload_threshold;
+
+    // Respect critical battery threshold across auto & perf modes to protect battery
+    if policy.mode != "eco" && policy.auto_unload_enabled && power.valid {
+        if battery_critical && splash_healthy && !splash_unloaded {
             return PowerDecision {
                 gpu_share: 50,
                 band: BatteryBand::Low,
                 should_unload: true,
                 should_reload: false,
+                should_keep_awake: false,
             };
         }
         if power.on_ac && auto_unloaded_by_policy && splash_unloaded {
@@ -303,9 +315,20 @@ pub fn evaluate_power_policy(
                 band: BatteryBand::Ac,
                 should_unload: false,
                 should_reload: true,
+                should_keep_awake: true,
             };
         }
     }
+
+    let should_keep_awake = if power.on_ac {
+        true
+    } else {
+        policy.keep_awake_on_battery_with_network
+            && network_online
+            && !eco_forced
+            && !splash_unloaded
+            && !battery_critical
+    };
 
     match policy.mode.as_str() {
         "eco" => PowerDecision {
@@ -313,12 +336,14 @@ pub fn evaluate_power_policy(
             band: if power.on_ac { BatteryBand::Ac } else { BatteryBand::Low },
             should_unload: false,
             should_reload: false,
+            should_keep_awake,
         },
         "perf" => PowerDecision {
             gpu_share: clamp_gpu_share(policy.ac_gpu_share),
             band: if power.on_ac { BatteryBand::Ac } else { BatteryBand::High },
             should_unload: false,
             should_reload: false,
+            should_keep_awake,
         },
         _ => {
             if power.on_ac {
@@ -327,6 +352,7 @@ pub fn evaluate_power_policy(
                     band: BatteryBand::Ac,
                     should_unload: false,
                     should_reload: false,
+                    should_keep_awake,
                 };
             }
             let pct = if power.valid { power.percent } else { 100 };
@@ -361,15 +387,38 @@ pub fn evaluate_power_policy(
                 band,
                 should_unload: false,
                 should_reload: false,
+                should_keep_awake,
             }
         }
     }
+}
+
+pub fn check_network_online() -> bool {
+    if let Ok(out) = Command::new("/sbin/route").args(["-n", "get", "default"]).output() {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if txt.contains("gateway:") || txt.contains("interface:") {
+                return true;
+            }
+        }
+    }
+    if let Ok(out) = Command::new("/usr/sbin/scutil").args(["--nwi"]).output() {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if txt.contains("(Reachable)") {
+                return true;
+            }
+        }
+    }
+    !detect_all_reachable_hosts().is_empty()
 }
 
 struct PolicyRuntimeState {
     gpu_share: i64,
     last_band: BatteryBand,
     auto_unloaded_by_policy: bool,
+    last_keep_awake: bool,
+    last_network_online: bool,
     prev_metrics: Option<SplashRawMetrics>,
     last_decode_live: Option<f64>,
     last_prefill_live: Option<f64>,
@@ -381,6 +430,13 @@ pub struct DeckController {
     runtime: Mutex<PolicyRuntimeState>,
     splash_label: Mutex<String>,
     jobs_mutex: Mutex<()>,
+    wake_child: Mutex<Option<std::process::Child>>,
+}
+
+impl Drop for DeckController {
+    fn drop(&mut self) {
+        self.sync_wake_assertion(false);
+    }
 }
 
 impl DeckController {
@@ -392,6 +448,8 @@ impl DeckController {
                 gpu_share: 100,
                 last_band: BatteryBand::Ac,
                 auto_unloaded_by_policy: false,
+                last_keep_awake: false,
+                last_network_online: true,
                 prev_metrics: None,
                 last_decode_live: None,
                 last_prefill_live: None,
@@ -399,6 +457,7 @@ impl DeckController {
             }),
             splash_label: Mutex::new(String::new()),
             jobs_mutex: Mutex::new(()),
+            wake_child: Mutex::new(None),
         };
         let cfg = ctrl.load_config();
         let label = if !cfg.splash_launch_agent.trim().is_empty() {
@@ -536,6 +595,7 @@ impl DeckController {
         } else {
             let _ = std::fs::remove_file(self.eco_force_path());
         }
+        self.apply_power_policy_now();
         self.is_eco_forced()
     }
 
@@ -640,7 +700,7 @@ impl DeckController {
     }
 
     pub fn toggle_splash_unload(&self) -> bool {
-        if self.is_splash_unloaded() {
+        let unloaded = if self.is_splash_unloaded() {
             self.load_splash_sync();
             self.runtime.lock().unwrap().auto_unloaded_by_policy = false;
             false
@@ -648,7 +708,9 @@ impl DeckController {
             self.unload_splash_sync();
             self.runtime.lock().unwrap().auto_unloaded_by_policy = false;
             true
-        }
+        };
+        self.apply_power_policy_now();
+        unloaded
     }
 
     pub fn restart_splash(&self) {
@@ -689,11 +751,35 @@ impl DeckController {
         }
     }
 
+    pub fn sync_wake_assertion(&self, keep_awake: bool) {
+        let mut guard = self.wake_child.lock().unwrap();
+        if keep_awake {
+            let alive = guard
+                .as_mut()
+                .map(|child| matches!(child.try_wait(), Ok(None)))
+                .unwrap_or(false);
+            if !alive {
+                let pid = std::process::id().to_string();
+                if let Ok(child) = Command::new("/usr/bin/caffeinate")
+                    .args(["-i", "-w", &pid])
+                    .spawn()
+                {
+                    *guard = Some(child);
+                }
+            }
+        } else if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     pub fn apply_power_policy_now(&self) {
         let policy = self.load_power_policy();
         let power = read_power_details();
         let splash_unloaded = self.is_splash_unloaded();
         let splash_healthy = !splash_unloaded && check_tcp_open(&host_port_from_url(&self.load_config().splash_url));
+        let network_online = check_network_online();
+        let eco_forced = self.is_eco_forced();
 
         let decision = {
             let mut rt = self.runtime.lock().unwrap();
@@ -709,10 +795,16 @@ impl DeckController {
                 splash_healthy,
                 splash_unloaded,
                 rt.auto_unloaded_by_policy,
+                network_online,
+                eco_forced,
             );
             rt.last_band = d.band;
+            rt.last_keep_awake = d.should_keep_awake;
+            rt.last_network_online = network_online;
             d
         };
+
+        self.sync_wake_assertion(decision.should_keep_awake);
 
         if decision.should_unload {
             self.runtime.lock().unwrap().auto_unloaded_by_policy = true;
@@ -757,6 +849,11 @@ impl DeckController {
             companion_urls.push(format!("http://{ip}:{}", config.companion_port));
         }
 
+        let (keep_awake_active, network_online) = {
+            let rt = self.runtime.lock().unwrap();
+            (rt.last_keep_awake, rt.last_network_online)
+        };
+
         DeckFullStateDTO {
             snapshot,
             power,
@@ -771,6 +868,8 @@ impl DeckController {
             phone_connected,
             phone_device_name,
             inference_active,
+            keep_awake_active,
+            network_online,
         }
     }
 
@@ -1732,25 +1831,85 @@ splash_gpu_share_percent 85
         p.on_ac = false;
         p.percent = 12;
 
-        let d1 = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, true, false, false);
+        let d1 = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, true, false, false, true, false);
         assert!(d1.should_unload);
+        assert!(!d1.should_keep_awake);
 
         p.on_ac = true;
         p.percent = 18;
-        let d2 = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, false, true, true);
+        let d2 = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, false, true, true, true, false);
         assert!(d2.should_reload);
         assert_eq!(d2.gpu_share, 100);
+        assert!(d2.should_keep_awake);
 
         p.on_ac = false;
         p.percent = 28; // within hysteresis of mid=25 + 5
-        let d3 = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, true, false, false);
+        let d3 = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, true, false, false, true, false);
         assert_eq!(d3.band, BatteryBand::Low);
         assert_eq!(d3.gpu_share, 50);
+        assert!(d3.should_keep_awake);
 
         p.percent = 50;
-        let d4 = evaluate_power_policy(&pol, &p, BatteryBand::Mid, true, true, false, false);
+        let d4 = evaluate_power_policy(&pol, &p, BatteryBand::Mid, true, true, false, false, true, false);
         assert_eq!(d4.band, BatteryBand::Mid);
         assert_eq!(d4.gpu_share, 70); // 55 + 15 interactive boost
+        assert!(d4.should_keep_awake);
+    }
+
+    #[test]
+    fn power_policy_keep_awake_respects_network_battery_and_eco() {
+        let mut pol = PowerPolicyDTO::default();
+        let mut p = PowerDetailsDTO::default();
+        p.valid = true;
+
+        // 1. On AC -> always keep awake
+        p.on_ac = true;
+        p.percent = 50;
+        assert!(evaluate_power_policy(&pol, &p, BatteryBand::Ac, false, true, false, false, false, true).should_keep_awake);
+
+        // 2. On battery >60% with network -> awake + 85% GPU
+        p.on_ac = false;
+        p.percent = 70;
+        let hi = evaluate_power_policy(&pol, &p, BatteryBand::High, false, true, false, false, true, false);
+        assert!(hi.should_keep_awake);
+        assert_eq!(hi.gpu_share, 85);
+
+        // 3. On battery 40% with network -> awake + 55% GPU
+        p.percent = 40;
+        let mid = evaluate_power_policy(&pol, &p, BatteryBand::Mid, false, true, false, false, true, false);
+        assert!(mid.should_keep_awake);
+        assert_eq!(mid.gpu_share, 55);
+
+        // 4. On battery 20% with network -> awake + 50% GPU
+        p.percent = 20;
+        let low = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, true, false, false, true, false);
+        assert!(low.should_keep_awake);
+        assert_eq!(low.gpu_share, 50);
+
+        // 5. On battery 14% (<= 15%) with network -> unload + allow sleep
+        p.percent = 14;
+        let crit = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, true, false, false, true, false);
+        assert!(crit.should_unload);
+        assert!(!crit.should_keep_awake);
+
+        // 6. On battery 80% WITHOUT network -> allow sleep
+        p.percent = 80;
+        assert!(!evaluate_power_policy(&pol, &p, BatteryBand::High, false, true, false, false, false, false).should_keep_awake);
+
+        // 7. On battery 80% WITH network in eco_forced -> allow sleep
+        assert!(!evaluate_power_policy(&pol, &p, BatteryBand::High, false, true, false, false, true, true).should_keep_awake);
+
+        // 8. On battery 80% WITH network when option disabled -> allow sleep
+        pol.keep_awake_on_battery_with_network = false;
+        assert!(!evaluate_power_policy(&pol, &p, BatteryBand::High, false, true, false, false, true, false).should_keep_awake);
+
+        // 9. Perf mode still obeys critical auto-unload threshold
+        pol.mode = "perf".into();
+        pol.keep_awake_on_battery_with_network = true;
+        p.percent = 14;
+        let perf_crit = evaluate_power_policy(&pol, &p, BatteryBand::Low, false, true, false, false, true, false);
+        assert!(perf_crit.should_unload);
+        assert!(!perf_crit.should_keep_awake);
     }
 
     #[test]

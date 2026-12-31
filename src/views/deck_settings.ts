@@ -154,7 +154,10 @@ export function renderDeckEnergyPanel(s: DeckSettingsState): string {
                 <span class="icon-tile">${DS_ICONS.power}</span>
                 <strong>${escapeHtml(t("deck_real_power"))}</strong>
               </div>
-              <span class="tag ${snap?.thermalWarning ? "warn" : ""}">${escapeHtml(translateThermal(snap?.thermalLabel || "Nominal"))}</span>
+              <div class="row" style="gap:6px">
+                <span class="tag ${f?.keepAwakeActive ? "ok" : ""}">${escapeHtml(f?.keepAwakeActive ? t("deck_awake_active") : t("deck_awake_idle"))}</span>
+                <span class="tag ${snap?.thermalWarning ? "warn" : ""}">${escapeHtml(translateThermal(snap?.thermalLabel || "Nominal"))}</span>
+              </div>
             </div>
             <div style="font-size:24px;font-weight:650;font-variant-numeric:tabular-nums">${p?.systemLoadWatts.toFixed(2) ?? "0.00"} W</div>
             <div class="metric-sub" style="font-variant-numeric:tabular-nums">
@@ -215,6 +218,7 @@ export function renderDeckEnergyPanel(s: DeckSettingsState): string {
                 <div class="row wrap" style="gap:16px;padding-top:6px;border-top:1px solid var(--border)">
                   <label class="check-row"><input type="checkbox" id="de-boost" ${pol.interactiveBoostEnabled ? "checked" : ""} /> ${escapeHtml(t("deck_check_boost"))}</label>
                   <label class="check-row"><input type="checkbox" id="de-auto-unload" ${pol.autoUnloadEnabled ? "checked" : ""} /> ${escapeHtml(t("deck_check_auto_unload"))}</label>
+                  <label class="check-row"><input type="checkbox" id="de-keep-awake-net" ${pol.keepAwakeOnBatteryWithNetwork !== false ? "checked" : ""} /> ${escapeHtml(t("deck_check_keep_awake_net"))}</label>
                   <label class="check-row"><input type="checkbox" id="de-discord-batt" ${f?.discordAllowedOnBattery ? "checked" : ""} /> ${escapeHtml(t("deck_check_discord_batt"))}</label>
                   <label class="check-row"><input type="checkbox" id="de-eco-forced" ${f?.ecoForced ? "checked" : ""} /> ${escapeHtml(t("deck_check_eco_forced"))}</label>
                 </div>

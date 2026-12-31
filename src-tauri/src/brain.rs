@@ -16,6 +16,8 @@ pub struct BrainMemoryDTO {
     pub importance: i64,
     pub source: String,
     pub created_at: String,
+    #[serde(default)]
+    pub event_date: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,7 +26,74 @@ pub struct BrainStatsDTO {
     pub active: i64,
     pub archived: i64,
     pub edges: i64,
+    #[serde(default)]
+    pub memory_links: i64,
+    #[serde(default)]
+    pub open_questions: i64,
+    #[serde(default)]
+    pub open_proposals: i64,
     pub by_kind: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrainEdgeDTO {
+    pub id: i64,
+    pub src: String,
+    pub rel: String,
+    pub dst: String,
+    pub evidence: String,
+    pub confidence: f64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryLinkDTO {
+    pub id: i64,
+    pub src_id: i64,
+    pub src_subject: String,
+    pub dst_id: i64,
+    pub dst_subject: String,
+    pub rel: String,
+    pub rationale: String,
+    pub strength: f64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrainGraphDTO {
+    pub edges: Vec<BrainEdgeDTO>,
+    pub memory_links: Vec<MemoryLinkDTO>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrainQuestionDTO {
+    pub id: i64,
+    pub question: String,
+    pub context: String,
+    pub category: String,
+    pub suggested_options: Vec<String>,
+    pub related_memory_ids: Vec<i64>,
+    pub status: String,
+    pub answer: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProactiveProposalDTO {
+    pub id: i64,
+    pub title: String,
+    pub summary: String,
+    pub rationale: String,
+    pub action_plan: String,
+    pub category: String,
+    pub priority: i64,
+    pub status: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,7 +229,69 @@ pub fn infer_notification_category(title: &str, subtitle: &str, message: &str) -
     {
         return "run".into();
     }
+    if ["question", "clarification", "doute"]
+        .iter()
+        .any(|k| blob.contains(k))
+    {
+        return "question".into();
+    }
+    if ["idée mox", "idee mox", "proposition", "proposal"]
+        .iter()
+        .any(|k| blob.contains(k))
+    {
+        return "proposal".into();
+    }
     "general".into()
+}
+
+fn sanitize_sensitive_text(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = text.to_string();
+    // Redact common API tokens
+    for prefix in ["sk-", "ghp_", "eyJ"] {
+        while let Some(pos) = out.find(prefix) {
+            let end = out[pos..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+                .map(|rel| pos + rel)
+                .unwrap_or(out.len());
+            if end - pos >= 16 {
+                out.replace_range(pos..end, "[REDACTED]");
+            } else {
+                break;
+            }
+        }
+    }
+    // Redact personal door/alarm/pin codes (e.g. "code alarme : 123456")
+    let lower = out.to_lowercase();
+    for kw in ["code alarme", "code de l'alarme", "code maison", "code porte", "digicode", "code pin"] {
+        if let Some(pos) = lower.find(kw) {
+            let search_start = pos + kw.len();
+            let search_end = (search_start + 32).min(out.len());
+            if let Some(slice) = out.get(search_start..search_end) {
+                let mut d_start = None;
+                let mut d_end = None;
+                for (i, ch) in slice.char_indices() {
+                    if ch.is_ascii_digit() {
+                        if d_start.is_none() { d_start = Some(i); }
+                        d_end = Some(i + ch.len_utf8());
+                    } else if d_start.is_some() {
+                        break;
+                    }
+                }
+                if let (Some(ds), Some(de)) = (d_start, d_end) {
+                    if de - ds >= 4 && de - ds <= 8 {
+                        let abs_s = search_start + ds;
+                        let abs_e = search_start + de;
+                        out.replace_range(abs_s..abs_e, "[REDACTED]");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 impl BrainDatabase {
@@ -213,6 +344,46 @@ impl BrainDatabase {
                 created_at REAL NOT NULL,
                 UNIQUE(src, rel, dst)
             );
+            CREATE TABLE IF NOT EXISTS memory_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                src_id INTEGER NOT NULL,
+                dst_id INTEGER NOT NULL,
+                rel TEXT NOT NULL,
+                rationale TEXT NOT NULL DEFAULT '',
+                strength REAL NOT NULL DEFAULT 0.8,
+                created_at REAL NOT NULL,
+                UNIQUE(src_id, dst_id, rel)
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_links_src ON memory_links(src_id);
+            CREATE INDEX IF NOT EXISTS idx_memory_links_dst ON memory_links(dst_id);
+            CREATE TABLE IF NOT EXISTS brain_questions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                question TEXT NOT NULL,
+                context TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'clarification',
+                suggested_options TEXT NOT NULL DEFAULT '[]',
+                related_memory_ids TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'open',
+                answer TEXT NOT NULL DEFAULT '',
+                fingerprint TEXT NOT NULL UNIQUE,
+                created_at REAL NOT NULL,
+                answered_at REAL DEFAULT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_brain_questions_status ON brain_questions(status, created_at DESC);
+            CREATE TABLE IF NOT EXISTS proactive_proposals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                rationale TEXT NOT NULL DEFAULT '',
+                action_plan TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'optimization',
+                priority INTEGER NOT NULL DEFAULT 5,
+                status TEXT NOT NULL DEFAULT 'open',
+                fingerprint TEXT NOT NULL UNIQUE,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_proactive_proposals_status ON proactive_proposals(status, priority DESC, created_at DESC);
             CREATE TABLE IF NOT EXISTS agent_notifications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
@@ -250,6 +421,17 @@ impl BrainDatabase {
             ",
         )
         .map_err(|e| format!("Schema init error: {e}"))?;
+        // Backwards-compatible column migrations on edges
+        for alter in [
+            "ALTER TABLE memories ADD COLUMN event_date TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE edges ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8",
+            "ALTER TABLE edges ADD COLUMN evidence TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE edges ADD COLUMN src_memory_id INTEGER DEFAULT NULL",
+            "ALTER TABLE edges ADD COLUMN dst_memory_id INTEGER DEFAULT NULL",
+            "ALTER TABLE edges ADD COLUMN superseded_at REAL DEFAULT NULL",
+        ] {
+            let _ = conn.execute(alter, []);
+        }
         Ok(())
     }
 
@@ -259,6 +441,9 @@ impl BrainDatabase {
                 active: 0,
                 archived: 0,
                 edges: 0,
+                memory_links: 0,
+                open_questions: 0,
+                open_proposals: 0,
                 by_kind: BTreeMap::new(),
             };
         };
@@ -277,7 +462,28 @@ impl BrainDatabase {
             )
             .unwrap_or(0);
         let edges: i64 = conn
-            .query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE superseded_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let memory_links: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memory_links", [], |r| r.get(0))
+            .unwrap_or(0);
+        let open_questions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM brain_questions WHERE status = 'open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let open_proposals: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM proactive_proposals WHERE status = 'open'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
         let mut by_kind = BTreeMap::new();
         if let Ok(mut stmt) = conn.prepare(
@@ -295,12 +501,16 @@ impl BrainDatabase {
             active,
             archived,
             edges,
+            memory_links,
+            open_questions,
+            open_proposals,
             by_kind,
         }
     }
 
     fn map_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<BrainMemoryDTO> {
         let updated: f64 = r.get(7)?;
+        let ev: String = r.get::<_, String>(8).unwrap_or_default();
         Ok(BrainMemoryDTO {
             id: r.get(0)?,
             kind: r.get(1)?,
@@ -310,6 +520,7 @@ impl BrainDatabase {
             importance: r.get(5)?,
             source: r.get(6)?,
             created_at: ts_to_iso(updated),
+            event_date: ev,
         })
     }
 
@@ -319,11 +530,11 @@ impl BrainDatabase {
         };
         let lim = limit.clamp(1, 500) as i64;
         let sql = if kind.is_some() {
-            "SELECT id, kind, subject, content, tags, importance, source_session, updated_at
+            "SELECT id, kind, subject, content, tags, importance, source_session, updated_at, COALESCE(event_date,'')
              FROM memories WHERE superseded_by IS NULL AND kind = ?1
              ORDER BY updated_at DESC LIMIT ?2"
         } else {
-            "SELECT id, kind, subject, content, tags, importance, source_session, updated_at
+            "SELECT id, kind, subject, content, tags, importance, source_session, updated_at, COALESCE(event_date,'')
              FROM memories WHERE superseded_by IS NULL
              ORDER BY updated_at DESC LIMIT ?1"
         };
@@ -356,12 +567,12 @@ impl BrainDatabase {
                 .collect::<Vec<_>>()
                 .join(" OR ");
             let sql = if kind.is_some() {
-                "SELECT m.id, m.kind, m.subject, m.content, m.tags, m.importance, m.source_session, m.updated_at
+                "SELECT m.id, m.kind, m.subject, m.content, m.tags, m.importance, m.source_session, m.updated_at, COALESCE(m.event_date,'')
                  FROM memories_fts f JOIN memories m ON m.id = f.rowid
                  WHERE memories_fts MATCH ?1 AND m.superseded_by IS NULL AND m.kind = ?2
                  ORDER BY f.rank LIMIT ?3"
             } else {
-                "SELECT m.id, m.kind, m.subject, m.content, m.tags, m.importance, m.source_session, m.updated_at
+                "SELECT m.id, m.kind, m.subject, m.content, m.tags, m.importance, m.source_session, m.updated_at, COALESCE(m.event_date,'')
                  FROM memories_fts f JOIN memories m ON m.id = f.rowid
                  WHERE memories_fts MATCH ?1 AND m.superseded_by IS NULL
                  ORDER BY f.rank LIMIT ?2"
@@ -383,12 +594,12 @@ impl BrainDatabase {
         // LIKE fallback
         let pat = format!("%{}%", query.to_lowercase());
         let sql = if kind.is_some() {
-            "SELECT id, kind, subject, content, tags, importance, source_session, updated_at
+            "SELECT id, kind, subject, content, tags, importance, source_session, updated_at, COALESCE(event_date,'')
              FROM memories WHERE superseded_by IS NULL AND kind = ?1
                AND (lower(subject) LIKE ?2 OR lower(content) LIKE ?2 OR lower(tags) LIKE ?2)
              ORDER BY updated_at DESC LIMIT ?3"
         } else {
-            "SELECT id, kind, subject, content, tags, importance, source_session, updated_at
+            "SELECT id, kind, subject, content, tags, importance, source_session, updated_at, COALESCE(event_date,'')
              FROM memories WHERE superseded_by IS NULL
                AND (lower(subject) LIKE ?1 OR lower(content) LIKE ?1 OR lower(tags) LIKE ?1)
              ORDER BY updated_at DESC LIMIT ?2"
@@ -416,11 +627,13 @@ impl BrainDatabase {
         let conn = self.connect().ok()?;
         let now = now_ts();
         let imp = importance.clamp(1, 10);
+        let safe_content = sanitize_sensitive_text(content);
+        let safe_subject = sanitize_sensitive_text(subject);
         let empty_blob: &[u8] = &[];
         let res = conn.execute(
             "INSERT INTO memories (kind, subject, content, tags, importance, source_session, created_at, updated_at, last_accessed_at, access_count, embedding, trust_level)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7, 0, ?8, 'user_direct')",
-            params![kind, subject, content, tags, imp, source, now, empty_blob],
+            params![kind, safe_subject, safe_content, tags, imp, source, now, empty_blob],
         );
         if res.is_ok() {
             Some(conn.last_insert_rowid())
@@ -512,10 +725,300 @@ impl BrainDatabase {
             }
             return UpsertOutcome::Unchanged;
         }
-        match self.remember(content, kind, subject, tags, importance, source) {
-            Some(id) => UpsertOutcome::Inserted(id),
-            None => UpsertOutcome::Unchanged,
+        if let Some(id) = self.remember(content, kind, subject, tags, importance, source) {
+            UpsertOutcome::Inserted(id)
+        } else {
+            UpsertOutcome::Unchanged
         }
+    }
+
+    // MARK: Relational Graph, Questions & Proactive Proposals
+
+    pub fn get_graph(&self, query: Option<&str>, limit: usize) -> BrainGraphDTO {
+        let Ok(conn) = self.connect() else {
+            return BrainGraphDTO {
+                edges: Vec::new(),
+                memory_links: Vec::new(),
+            };
+        };
+        let lim = limit.clamp(1, 200) as i64;
+        let q_trim = query.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+
+        let edges: Vec<BrainEdgeDTO> = if let Some(ref qt) = q_trim {
+            let pat = format!("%{qt}%");
+            conn.prepare(
+                "SELECT id, src, rel, dst, COALESCE(evidence,''), COALESCE(confidence,0.8), created_at
+                 FROM edges
+                 WHERE superseded_at IS NULL
+                   AND (lower(src) LIKE ?1 OR lower(dst) LIKE ?1 OR lower(rel) LIKE ?1 OR lower(COALESCE(evidence,'')) LIKE ?1)
+                 ORDER BY confidence DESC, id DESC LIMIT ?2",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![pat, lim], |r| {
+                    let ca: f64 = r.get(6)?;
+                    Ok(BrainEdgeDTO {
+                        id: r.get(0)?,
+                        src: r.get(1)?,
+                        rel: r.get(2)?,
+                        dst: r.get(3)?,
+                        evidence: r.get(4)?,
+                        confidence: r.get(5)?,
+                        created_at: ts_to_iso(ca),
+                    })
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+        } else {
+            conn.prepare(
+                "SELECT id, src, rel, dst, COALESCE(evidence,''), COALESCE(confidence,0.8), created_at
+                 FROM edges WHERE superseded_at IS NULL
+                 ORDER BY id DESC LIMIT ?1",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![lim], |r| {
+                    let ca: f64 = r.get(6)?;
+                    Ok(BrainEdgeDTO {
+                        id: r.get(0)?,
+                        src: r.get(1)?,
+                        rel: r.get(2)?,
+                        dst: r.get(3)?,
+                        evidence: r.get(4)?,
+                        confidence: r.get(5)?,
+                        created_at: ts_to_iso(ca),
+                    })
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+        };
+
+        let memory_links: Vec<MemoryLinkDTO> = if let Some(ref qt) = q_trim {
+            let pat = format!("%{qt}%");
+            conn.prepare(
+                "SELECT ml.id, ml.src_id, ms.subject, ml.dst_id, md.subject, ml.rel, ml.rationale, ml.strength, ml.created_at
+                 FROM memory_links ml
+                 JOIN memories ms ON ms.id = ml.src_id
+                 JOIN memories md ON md.id = ml.dst_id
+                 WHERE ms.superseded_by IS NULL AND md.superseded_by IS NULL
+                   AND (lower(ms.subject) LIKE ?1 OR lower(md.subject) LIKE ?1 OR lower(ml.rel) LIKE ?1 OR lower(ml.rationale) LIKE ?1)
+                 ORDER BY ml.strength DESC, ml.id DESC LIMIT ?2",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![pat, lim], |r| {
+                    let ca: f64 = r.get(8)?;
+                    Ok(MemoryLinkDTO {
+                        id: r.get(0)?,
+                        src_id: r.get(1)?,
+                        src_subject: r.get(2)?,
+                        dst_id: r.get(3)?,
+                        dst_subject: r.get(4)?,
+                        rel: r.get(5)?,
+                        rationale: r.get(6)?,
+                        strength: r.get(7)?,
+                        created_at: ts_to_iso(ca),
+                    })
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+        } else {
+            conn.prepare(
+                "SELECT ml.id, ml.src_id, ms.subject, ml.dst_id, md.subject, ml.rel, ml.rationale, ml.strength, ml.created_at
+                 FROM memory_links ml
+                 JOIN memories ms ON ms.id = ml.src_id
+                 JOIN memories md ON md.id = ml.dst_id
+                 WHERE ms.superseded_by IS NULL AND md.superseded_by IS NULL
+                 ORDER BY ml.id DESC LIMIT ?1",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![lim], |r| {
+                    let ca: f64 = r.get(8)?;
+                    Ok(MemoryLinkDTO {
+                        id: r.get(0)?,
+                        src_id: r.get(1)?,
+                        src_subject: r.get(2)?,
+                        dst_id: r.get(3)?,
+                        dst_subject: r.get(4)?,
+                        rel: r.get(5)?,
+                        rationale: r.get(6)?,
+                        strength: r.get(7)?,
+                        created_at: ts_to_iso(ca),
+                    })
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+        };
+
+        BrainGraphDTO {
+            edges,
+            memory_links,
+        }
+    }
+
+    pub fn list_questions(&self, status: Option<&str>, limit: usize) -> Vec<BrainQuestionDTO> {
+        let Ok(conn) = self.connect() else {
+            return Vec::new();
+        };
+        let lim = limit.clamp(1, 100) as i64;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            let opts_raw: String = r.get(4)?;
+            let rel_raw: String = r.get(5)?;
+            let ca: f64 = r.get(8)?;
+            Ok(BrainQuestionDTO {
+                id: r.get(0)?,
+                question: r.get(1)?,
+                context: r.get(2)?,
+                category: r.get(3)?,
+                suggested_options: serde_json::from_str(&opts_raw).unwrap_or_default(),
+                related_memory_ids: serde_json::from_str(&rel_raw).unwrap_or_default(),
+                status: r.get(6)?,
+                answer: r.get(7)?,
+                created_at: ts_to_iso(ca),
+            })
+        };
+        if let Some(st_filter) = status.filter(|s| !s.is_empty() && *s != "all") {
+            conn.prepare(
+                "SELECT id, question, context, category, suggested_options, related_memory_ids, status, answer, created_at
+                 FROM brain_questions WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )
+            .and_then(|mut st| st.query_map(params![st_filter, lim], map_row).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+        } else {
+            conn.prepare(
+                "SELECT id, question, context, category, suggested_options, related_memory_ids, status, answer, created_at
+                 FROM brain_questions ORDER BY created_at DESC LIMIT ?1",
+            )
+            .and_then(|mut st| st.query_map(params![lim], map_row).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+        }
+    }
+
+    pub fn answer_question(&self, id: i64, answer: &str) -> Result<BrainQuestionDTO, String> {
+        let ans = answer.trim();
+        if ans.is_empty() {
+            return Err("Réponse vide".into());
+        }
+        let conn = self.connect()?;
+        let row: Option<(String, String, String, String, String, f64)> = conn
+            .query_row(
+                "SELECT question, context, category, suggested_options, related_memory_ids, created_at
+                 FROM brain_questions WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((question, context, category, opts_raw, rel_raw, created_at)) = row else {
+            return Err("Question introuvable".into());
+        };
+        let now = now_ts();
+        conn.execute(
+            "UPDATE brain_questions SET status = 'answered', answer = ?1, answered_at = ?2 WHERE id = ?3",
+            params![ans, now, id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mem_kind = if category == "preference" || category == "workflow" {
+            "preference"
+        } else {
+            "fact"
+        };
+        let subject: String = format!("Clarification: {}", question.chars().take(56).collect::<String>());
+        let content = format!("Q: {question} -> Réponse d'Ewan : {ans}");
+        let rel_ids: Vec<i64> = serde_json::from_str(&rel_raw).unwrap_or_default();
+        if let Some(new_mem_id) = self.remember(
+            &content,
+            mem_kind,
+            &subject,
+            "clarification,mox_question",
+            8,
+            &format!("brain_question:{id}"),
+        ) {
+            for rid in &rel_ids {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO memory_links(src_id, dst_id, rel, rationale, strength, created_at)
+                     VALUES (?1, ?2, 'CLARIFIE', ?3, 0.9, ?4)",
+                    params![new_mem_id, rid, format!("Réponse question #{id}"), now],
+                );
+            }
+        }
+
+        Ok(BrainQuestionDTO {
+            id,
+            question,
+            context,
+            category,
+            suggested_options: serde_json::from_str(&opts_raw).unwrap_or_default(),
+            related_memory_ids: rel_ids,
+            status: "answered".into(),
+            answer: ans.to_string(),
+            created_at: ts_to_iso(created_at),
+        })
+    }
+
+    pub fn dismiss_question(&self, id: i64) -> bool {
+        let Ok(conn) = self.connect() else {
+            return false;
+        };
+        conn.execute(
+            "UPDATE brain_questions SET status = 'dismissed', answered_at = ?1 WHERE id = ?2",
+            params![now_ts(), id],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn list_proposals(&self, status: Option<&str>, limit: usize) -> Vec<ProactiveProposalDTO> {
+        let Ok(conn) = self.connect() else {
+            return Vec::new();
+        };
+        let lim = limit.clamp(1, 100) as i64;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            let ca: f64 = r.get(8)?;
+            Ok(ProactiveProposalDTO {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                summary: r.get(2)?,
+                rationale: r.get(3)?,
+                action_plan: r.get(4)?,
+                category: r.get(5)?,
+                priority: r.get(6)?,
+                status: r.get(7)?,
+                created_at: ts_to_iso(ca),
+            })
+        };
+        if let Some(st_filter) = status.filter(|s| !s.is_empty() && *s != "all") {
+            conn.prepare(
+                "SELECT id, title, summary, rationale, action_plan, category, priority, status, created_at
+                 FROM proactive_proposals WHERE status = ?1 ORDER BY priority DESC, created_at DESC LIMIT ?2",
+            )
+            .and_then(|mut st| st.query_map(params![st_filter, lim], map_row).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+        } else {
+            conn.prepare(
+                "SELECT id, title, summary, rationale, action_plan, category, priority, status, created_at
+                 FROM proactive_proposals ORDER BY priority DESC, created_at DESC LIMIT ?1",
+            )
+            .and_then(|mut st| st.query_map(params![lim], map_row).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+        }
+    }
+
+    pub fn update_proposal_status(&self, id: i64, status: &str) -> bool {
+        if !matches!(status, "open" | "accepted" | "dismissed" | "done") {
+            return false;
+        }
+        let Ok(conn) = self.connect() else {
+            return false;
+        };
+        conn.execute(
+            "UPDATE proactive_proposals SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now_ts(), id],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
     }
 
     pub fn forget_topic(&self, query: &str) -> i64 {
@@ -854,19 +1357,25 @@ impl BrainDatabase {
             .collect();
 
         let home = std::env::var("HOME").unwrap_or_default();
+        // Read ~/Documents/Factures on a bounded helper thread so macOS TCC never stalls Coaching
         let invoices_dir = PathBuf::from(&home).join("Documents/Factures");
-        let mut invoices = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(invoices_dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if !name.starts_with('.') {
-                    invoices.push(name);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut list = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(invoices_dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if !name.starts_with('.') {
+                        list.push(name);
+                    }
                 }
+                list.sort();
+                list.reverse();
+                list.truncate(20);
             }
-            invoices.sort();
-            invoices.reverse();
-            invoices.truncate(20);
-        }
+            let _ = tx.send(list);
+        });
+        let invoices = rx.recv_timeout(std::time::Duration::from_millis(800)).unwrap_or_default();
 
         let wishlist_path = PathBuf::from(&home).join(".hermes/wishlist.md");
         let mut wishlist_items = Vec::new();
@@ -1032,6 +1541,73 @@ mod tests {
         assert_eq!(db.prune_old_notifications(-10.0), 1);
         assert!(db.list_notifications(true, 50, None).is_empty());
 
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_brain_graph_questions_and_proposals() {
+        let tmp = std::env::temp_dir().join(format!("mox_graph_{}.db", crate::auth::random_hex(6)));
+        let db = BrainDatabase::new(tmp.clone());
+        let m1 = db.remember("Splash tourne Muse Glimmer", "infra", "Splash", "ai", 8, "test").unwrap();
+        let m2 = db.remember("MOX appelle Splash en local", "infra", "MOX", "app", 8, "test").unwrap();
+
+        {
+            let conn = db.connect().unwrap();
+            let now = now_ts();
+            conn.execute(
+                "INSERT INTO edges(src, rel, dst, created_at, confidence, evidence) VALUES ('MOX', 'UTILISE', 'Splash', ?1, 0.9, 'local:8000')",
+                params![now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO memory_links(src_id, dst_id, rel, rationale, strength, created_at) VALUES (?1, ?2, 'DEPEND_DE', 'MOX infère sur Splash', 0.9, ?3)",
+                params![m2, m1, now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO brain_questions(question, context, category, suggested_options, related_memory_ids, status, answer, fingerprint, created_at)
+                 VALUES ('Veux-tu garder le port 8742 ?', 'Test', 'preference', '[\"Oui\",\"Non\"]', ?1, 'open', '', 'fp_q1', ?2)",
+                params![format!("[{m2}]"), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO proactive_proposals(title, summary, rationale, action_plan, category, priority, status, fingerprint, created_at, updated_at)
+                 VALUES ('Optimiser Splash', 'Activer cache persistant', 'Gain latence', 'Vérifier config Splash', 'optimization', 8, 'open', 'fp_p1', ?1, ?1)",
+                params![now],
+            ).unwrap();
+        }
+
+        let st = db.stats();
+        assert_eq!(st.edges, 1);
+        assert_eq!(st.memory_links, 1);
+        assert_eq!(st.open_questions, 1);
+        assert_eq!(st.open_proposals, 1);
+
+        let graph = db.get_graph(Some("splash"), 50);
+        assert_eq!(graph.edges.len(), 1);
+        assert_eq!(graph.memory_links.len(), 1);
+
+        let ans = db.answer_question(1, "Oui, garde 8742").unwrap();
+        assert_eq!(ans.status, "answered");
+        assert_eq!(db.stats().open_questions, 0);
+        assert_eq!(db.stats().memory_links, 2); // linked new clarification memory to m2
+
+        assert!(db.update_proposal_status(1, "accepted"));
+        assert_eq!(db.stats().open_proposals, 0);
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_brain_redacts_sensitive_codes_and_tokens() {
+        let tmp = std::env::temp_dir().join(format!("mox_redact_{}.db", crate::auth::random_hex(6)));
+        let db = BrainDatabase::new(tmp.clone());
+        let id1 = db.remember("Code alarme : 987654", "fact", "Maison", "test", 5, "test").unwrap();
+        let id2 = db.remember("Cle API sk-abc123def456ghi789", "fact", "API", "test", 5, "test").unwrap();
+        let mems = db.list_memories(None, 20);
+        let m1 = mems.iter().find(|m| m.id == id1).unwrap();
+        let m2 = mems.iter().find(|m| m.id == id2).unwrap();
+        assert!(!m1.content.contains("987654"));
+        assert!(m1.content.contains("[REDACTED]"));
+        assert!(!m2.content.contains("sk-abc123def456ghi789"));
+        assert!(m2.content.contains("[REDACTED]"));
         let _ = std::fs::remove_file(tmp);
     }
 }

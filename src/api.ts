@@ -65,6 +65,7 @@ export interface PowerPolicyDTO {
   interactiveBoostEnabled: boolean;
   autoUnloadEnabled: boolean;
   autoUnloadThreshold: number;
+  keepAwakeOnBatteryWithNetwork?: boolean;
 }
 
 export interface AppConfigDTO {
@@ -101,6 +102,8 @@ export interface DeckFullStateDTO {
   phoneConnected: boolean;
   phoneDeviceName: string;
   inferenceActive: boolean;
+  keepAwakeActive?: boolean;
+  networkOnline?: boolean;
 }
 
 export interface ProjectDTO {
@@ -190,7 +193,61 @@ export interface BrainStatsDTO {
   active: number;
   archived: number;
   edges: number;
+  memoryLinks?: number;
+  openQuestions?: number;
+  openProposals?: number;
   byKind: Record<string, number>;
+}
+
+export interface BrainEdgeDTO {
+  id: number;
+  src: string;
+  rel: string;
+  dst: string;
+  evidence: string;
+  confidence: number;
+  createdAt: string;
+}
+
+export interface MemoryLinkDTO {
+  id: number;
+  srcId: number;
+  srcSubject: string;
+  dstId: number;
+  dstSubject: string;
+  rel: string;
+  rationale: string;
+  strength: number;
+  createdAt: string;
+}
+
+export interface BrainGraphDTO {
+  edges: BrainEdgeDTO[];
+  memoryLinks: MemoryLinkDTO[];
+}
+
+export interface BrainQuestionDTO {
+  id: number;
+  question: string;
+  context: string;
+  category: string;
+  suggestedOptions: string[];
+  relatedMemoryIds: number[];
+  status: string;
+  answer: string;
+  createdAt: string;
+}
+
+export interface ProactiveProposalDTO {
+  id: number;
+  title: string;
+  summary: string;
+  rationale: string;
+  actionPlan: string;
+  category: string;
+  priority: number;
+  status: string;
+  createdAt: string;
 }
 
 export interface BrainMemoryDTO {
@@ -202,6 +259,7 @@ export interface BrainMemoryDTO {
   importance: number;
   source: string;
   createdAt: string;
+  eventDate?: string;
 }
 
 export interface CronJobDTO {

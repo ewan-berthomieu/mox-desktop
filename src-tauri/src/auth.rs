@@ -158,6 +158,24 @@ impl CompanionAuth {
             .unwrap_or(8642)
     }
 
+    pub fn read_immich_brain_token(&self) -> Option<String> {
+        if let Ok(tok) = std::env::var("IMMICH_BRAIN_TOKEN") {
+            let t = tok.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+        let output = std::process::Command::new("security")
+            .args(["find-generic-password", "-s", "hermes.infra.IMMICH_BRAIN_TOKEN", "-w"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let t = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    }
+
     pub fn build_pairing_qr(&self, port: u16) -> Result<PairingQRResponse, String> {
         let (code, expires_in) = self.issue_pairing_code(300);
         let hosts = detect_all_reachable_hosts();
