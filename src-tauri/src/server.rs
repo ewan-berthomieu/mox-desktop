@@ -1650,7 +1650,10 @@ async fn handle_hermes_proxy(
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large").into_response(),
     };
 
-    let mut proxy_req = state.http.request(method, &target_url);
+    let is_session_create =
+        method == axum::http::Method::POST && (rest == "api/sessions" || rest.ends_with("/api/sessions"));
+
+    let mut proxy_req = state.http.request(method.clone(), &target_url);
     if let Some(key) = state.auth.read_hermes_api_key() {
         proxy_req = proxy_req.bearer_auth(key);
     }
@@ -1664,7 +1667,7 @@ async fn handle_hermes_proxy(
         proxy_req = proxy_req.header("Last-Event-ID", lei);
     }
     if !body_bytes.is_empty() {
-        proxy_req = proxy_req.body(body_bytes);
+        proxy_req = proxy_req.body(body_bytes.clone());
     }
 
     let upstream = match proxy_req.send().await {
@@ -1678,7 +1681,56 @@ async fn handle_hermes_proxy(
         }
     };
 
-    let status = upstream.status();
+    let mut status = upstream.status();
+
+    // Auto-disambiguate duplicate session titles rejected by Hermes gateway with HTTP 400 (invalid_title)
+    let upstream = if is_session_create && status == StatusCode::BAD_REQUEST {
+        let err_bytes = upstream.bytes().await.unwrap_or_default();
+        let err_txt = String::from_utf8_lossy(&err_bytes);
+        if err_txt.contains("invalid_title") || err_txt.contains("already in use") {
+            let mut obj = serde_json::from_slice::<Value>(&body_bytes).unwrap_or_else(|_| json!({}));
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(orig) = map.get("title").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) {
+                    if !orig.is_empty() {
+                        let suffix = crate::auth::random_hex(2);
+                        let short: String = orig.chars().take(60).collect();
+                        map.insert("title".into(), json!(format!("{short} · {suffix}")));
+                    } else {
+                        map.remove("title");
+                    }
+                }
+            }
+            let retry_body = serde_json::to_vec(&obj).unwrap_or_default();
+            let mut retry_req = state.http.request(method, &target_url);
+            if let Some(key) = state.auth.read_hermes_api_key() {
+                retry_req = retry_req.bearer_auth(key);
+            }
+            retry_req = retry_req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(retry_body);
+            match retry_req.send().await {
+                Ok(r2) => {
+                    status = r2.status();
+                    r2
+                }
+                Err(_) => {
+                    return Response::builder()
+                        .status(status)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(err_bytes))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+            }
+        } else {
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(err_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    } else {
+        upstream
+    };
     let ct = upstream
         .headers()
         .get(header::CONTENT_TYPE)
